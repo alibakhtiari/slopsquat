@@ -80,4 +80,4 @@ rules = ["ASSERTIONLESS_TEST", "TAUTOLOGICAL_ASSERT", "EMPTY_TEST_BODY"]
 
 ## License
 
-Dual-licensed under MIT or Apache-2.0.
+Licensed under the [MIT License](LICENSE-MIT).

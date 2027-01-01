@@ -76,6 +76,51 @@ fn cli_write_and_apply_baseline_suppresses_findings() {
 }
 
 #[test]
+fn cli_respects_custom_config_and_staged_git_diff() {
+    let tmp = TempDir::new().expect("tempdir");
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(tmp.path())
+        .status()
+        .expect("git init")
+        .success());
+
+    let cfg_path = tmp.path().join("slopsquat.toml");
+    std::fs::write(
+        &cfg_path,
+        "[tests]\nenabled = true\nrules = [\"EMPTY_TEST_BODY\"]\n",
+    )
+    .unwrap();
+
+    let test_file = tmp.path().join("sample.test.ts");
+    std::fs::write(
+        &test_file,
+        "test('empty', () => {});\ntest('taut', () => { assert.strictEqual(1, 1); });\n",
+    )
+    .unwrap();
+
+    assert!(Command::new("git")
+        .args(["add", "sample.test.ts"])
+        .current_dir(tmp.path())
+        .status()
+        .expect("git add")
+        .success());
+
+    let out = Command::new(slopsquat_bin())
+        .args([
+            "check", "--staged", "--only", "tests", "--format", "json", "--config",
+        ])
+        .arg(&cfg_path)
+        .current_dir(tmp.path())
+        .output()
+        .expect("run slopsquat staged");
+    assert_eq!(out.status.code(), Some(1));
+    let findings: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).expect("valid json");
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["rule"], "EMPTY_TEST_BODY");
+}
+
+#[test]
 fn cli_missing_file_returns_exit_code_2() {
     let out = Command::new(slopsquat_bin())
         .args([

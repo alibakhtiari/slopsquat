@@ -388,7 +388,7 @@ fn collect_ast_imports(
 
 fn extract_js_ast_node(node: Node<'_>, src: &[u8]) -> Vec<String> {
     match node.kind() {
-        "import_statement" => {
+        "import_statement" | "export_statement" => {
             if let Some(source_node) = node.child_by_field_name("source") {
                 if let Ok(text) = source_node.utf8_text(src) {
                     if let Some(pkg) = normalize_npm_specifier(text) {
@@ -567,6 +567,18 @@ fn extract_from_line(file: &Path, line: usize, content: &str) -> Vec<PackageRef>
             .collect();
     }
 
+    if file_name == "pyproject.toml" {
+        return parse_pyproject_dep_line(trimmed)
+            .into_iter()
+            .map(|name| PackageRef {
+                ecosystem: Ecosystem::PyPi,
+                name,
+                file: file.to_path_buf(),
+                line,
+            })
+            .collect();
+    }
+
     Vec::new()
 }
 
@@ -622,7 +634,9 @@ fn parse_cargo_dep_line(line: &str) -> Option<String> {
     ) {
         return None;
     }
-    if rhs.starts_with('{') && (rhs.contains("path =") || rhs.contains("git =")) {
+    if rhs.starts_with('{')
+        && (has_inline_table_key(rhs, "path") || has_inline_table_key(rhs, "git"))
+    {
         return None;
     }
     if rhs.starts_with('"') || rhs.starts_with('{') {
@@ -630,6 +644,68 @@ fn parse_cargo_dep_line(line: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn has_inline_table_key(inline_table: &str, key: &str) -> bool {
+    let inner = inline_table
+        .trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}');
+    inner
+        .split(',')
+        .any(|entry| entry.split_once('=').is_some_and(|(k, _)| k.trim() == key))
+}
+
+fn parse_pyproject_dep_line(line: &str) -> Option<String> {
+    if line.starts_with('[') {
+        return None;
+    }
+    // PEP 621 dependencies array entries: "requests>=2.31", "fastapi[standard]==0.115.0",
+    let stripped = line.trim_end_matches(',').trim();
+    if (stripped.starts_with('"') && stripped.ends_with('"'))
+        || (stripped.starts_with('\'') && stripped.ends_with('\''))
+    {
+        let inner = &stripped[1..stripped.len() - 1];
+        if inner.contains(['=', '>', '<', '~', '!', '[', ';']) {
+            return parse_requirements_line(inner);
+        }
+        return None;
+    }
+    // Poetry-style `pkg = "^1.0"` or `pkg = { version = "^1.0" }`
+    let (lhs, rhs) = line.split_once('=')?;
+    let name = lhs.trim();
+    let rhs = rhs.trim();
+    if name.is_empty()
+        || matches!(
+            name,
+            "name"
+                | "version"
+                | "description"
+                | "readme"
+                | "license"
+                | "requires-python"
+                | "python"
+        )
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    if rhs.starts_with('{') {
+        if has_inline_table_key(rhs, "path") || has_inline_table_key(rhs, "git") {
+            return None;
+        }
+        return has_inline_table_key(rhs, "version").then(|| name.to_string());
+    }
+    let unquoted = rhs.trim_matches(['"', '\'']);
+    let looks_like_constraint = unquoted.starts_with('^')
+        || unquoted.starts_with('~')
+        || unquoted.starts_with('>')
+        || unquoted.starts_with('<')
+        || unquoted.starts_with('=')
+        || unquoted.chars().next().is_some_and(|c| c.is_ascii_digit());
+    looks_like_constraint.then(|| name.to_string())
 }
 
 fn parse_package_json_dep_line(line: &str) -> Option<String> {
@@ -673,6 +749,7 @@ mod tests {
 import fs from 'fs';
 import { util } from './local';
 import { magic } from 'hallucinated-ai-pkg';
+export * from 'reexported-pkg';
 const x = require('@scope/real-pkg/subpath');
 ";
         let ts_pkgs = extract_imports_from_source(
@@ -681,9 +758,10 @@ const x = require('@scope/real-pkg/subpath');
             None,
             &HashSet::new(),
         );
-        assert_eq!(ts_pkgs.len(), 2);
+        assert_eq!(ts_pkgs.len(), 3);
         assert_eq!(ts_pkgs[0].name, "hallucinated-ai-pkg");
-        assert_eq!(ts_pkgs[1].name, "@scope/real-pkg");
+        assert_eq!(ts_pkgs[1].name, "reexported-pkg");
+        assert_eq!(ts_pkgs[2].name, "@scope/real-pkg");
 
         let py_src = "\
 import json
@@ -736,13 +814,34 @@ import newPkg from 'new-pkg';
             None
         );
         assert_eq!(
+            parse_cargo_dep_line("my-core = {path=\"../my-core\"}"),
+            None
+        );
+        assert_eq!(
             parse_cargo_dep_line("forked = { git = \"https://github.com/org/repo\" }"),
+            None
+        );
+        assert_eq!(
+            parse_cargo_dep_line("forked = {git=\"https://github.com/org/repo\"}"),
             None
         );
         assert_eq!(
             parse_cargo_dep_line("serde = \"1.0\""),
             Some("serde".into())
         );
+        assert_eq!(
+            parse_pyproject_dep_line("\"fastapi[standard]>=0.115.0\","),
+            Some("fastapi".into())
+        );
+        assert_eq!(
+            parse_pyproject_dep_line("httpx = \"^0.27.0\""),
+            Some("httpx".into())
+        );
+        assert_eq!(
+            parse_pyproject_dep_line("local-pkg = { path = \"../local\" }"),
+            None
+        );
+        assert_eq!(parse_pyproject_dep_line("python = \"^3.11\""), None);
         assert_eq!(
             parse_package_json_dep_line("\"@org/ui\": \"workspace:*\","),
             None

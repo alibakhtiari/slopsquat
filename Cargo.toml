@@ -6,10 +6,14 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "PR-diff Rust CLI and GitHub Action guarding against AI-hallucinated dependencies and hollow tests"
+repository = "https://github.com/alibakhtiari/slopsquat"
+readme = "README.md"
+keywords = ["security", "supply-chain", "ci", "ast", "cli"]
+categories = ["command-line-utilities", "development-tools"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

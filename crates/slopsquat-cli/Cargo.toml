@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [[bin]]
 name = "slopsquat"
@@ -14,7 +18,7 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
-slopsquat-core = { path = "../slopsquat-core" }
+slopsquat-core = { version = "0.1.1", path = "../slopsquat-core" }
 tokio.workspace = true
 
 [dev-dependencies]

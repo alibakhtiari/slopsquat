@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: ./ # replace with <owner>/slopsquat@v0
+      - uses: alibakhtiari/slopsquat@v0
         with:
           diff: origin/${{ github.base_ref }}...HEAD
           format: sarif

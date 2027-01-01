@@ -1,4 +1,3 @@
-use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use slopsquat_core::diff::{parse_unified_diff, read_git_diff};
 use slopsquat_core::extract::{
@@ -7,8 +6,10 @@ use slopsquat_core::extract::{
 use slopsquat_core::registry::{RegistryCache, RegistryClient, RegistryEndpoints};
 use slopsquat_core::report::render_findings;
 use slopsquat_core::rules::check_test_file;
-use slopsquat_core::{Baseline, CheckScope, Config, Finding, OutputFormat, Severity};
-use std::collections::{HashMap, HashSet};
+use slopsquat_core::{
+    Baseline, CheckScope, Config, Finding, OutputFormat, Result, Severity, SlopsquatError,
+};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -123,7 +124,7 @@ impl From<FailOnArg> for Severity {
     }
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     match run().await {
         Ok(should_fail) => {
@@ -134,7 +135,7 @@ async fn main() -> ExitCode {
             }
         }
         Err(err) => {
-            eprintln!("slopsquat error: {err:#}");
+            eprintln!("slopsquat error: {err}");
             ExitCode::from(2)
         }
     }
@@ -160,11 +161,14 @@ async fn run() -> Result<bool> {
             let scope: CheckScope = only.into();
             let out_fmt: OutputFormat = format.into();
             let min_fail_severity: Severity = fail_on.into();
-            let cwd = std::env::current_dir()?;
+            let cwd = std::env::current_dir().map_err(|source| SlopsquatError::Io {
+                path: PathBuf::from("."),
+                source,
+            })?;
             let workspace_members = discover_workspace_members(&cwd);
 
             let mut findings: Vec<Finding> = Vec::new();
-            let mut changed_files: HashSet<PathBuf> = HashSet::new();
+            let mut changed_files: BTreeSet<PathBuf> = BTreeSet::new();
             let mut added_lines_by_file: HashMap<PathBuf, HashSet<usize>> = HashMap::new();
             let mut added_lines = Vec::new();
 
@@ -180,7 +184,11 @@ async fn run() -> Result<bool> {
                 }
             } else {
                 for path in files {
-                    let content = std::fs::read_to_string(&path)?;
+                    let content =
+                        std::fs::read_to_string(&path).map_err(|source| SlopsquatError::Io {
+                            path: path.clone(),
+                            source,
+                        })?;
                     for (idx, line) in content.lines().enumerate() {
                         added_lines.push(slopsquat_core::diff::AddedLine {
                             file: path.clone(),
@@ -238,6 +246,14 @@ async fn run() -> Result<bool> {
                 }
             }
 
+            findings.sort_by(|a, b| {
+                a.file
+                    .cmp(&b.file)
+                    .then_with(|| a.line.cmp(&b.line))
+                    .then_with(|| a.rule.as_str().cmp(b.rule.as_str()))
+                    .then_with(|| a.message.cmp(&b.message))
+            });
+
             if let Some(baseline_out) = write_baseline {
                 let snapshot = Baseline::from_findings(&findings);
                 snapshot.save(&baseline_out)?;
@@ -255,7 +271,9 @@ async fn run() -> Result<bool> {
             }
 
             let rendered = render_findings(&findings, out_fmt)?;
-            println!("{rendered}");
+            if !rendered.is_empty() {
+                println!("{rendered}");
+            }
 
             let should_fail = findings.iter().any(|f| f.severity >= min_fail_severity);
             Ok(should_fail)

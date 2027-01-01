@@ -15,10 +15,10 @@ fn render_terminal(findings: &[Finding]) -> String {
     if findings.is_empty() {
         return "slopsquat: no issues found.".to_string();
     }
-    let mut out = String::new();
+    let mut lines = Vec::with_capacity(findings.len() * 2);
     for f in findings {
-        out.push_str(&format!(
-            "[{}] {}:{}: {} — {}\n",
+        lines.push(format!(
+            "[{}] {}:{}: {} — {}",
             f.severity,
             f.file.display(),
             f.line,
@@ -26,28 +26,34 @@ fn render_terminal(findings: &[Finding]) -> String {
             f.message
         ));
         if let Some(hint) = &f.suggestion {
-            out.push_str(&format!("  hint: {hint}\n"));
+            lines.push(format!("  hint: {hint}"));
         }
     }
-    out
+    lines.join("\n")
+}
+
+fn escape_github_data(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
 }
 
 fn render_github(findings: &[Finding]) -> String {
-    let mut out = String::new();
+    let mut lines = Vec::with_capacity(findings.len());
     for f in findings {
         let level = match f.severity {
             Severity::Error => "error",
             Severity::Warning => "warning",
         };
-        out.push_str(&format!(
-            "::{level} file={},line={},title={}::{}\n",
-            f.file.display(),
+        lines.push(format!(
+            "::{level} file={},line={},title={}::{}",
+            escape_github_data(&f.file.to_string_lossy()),
             f.line,
             f.rule,
-            f.message
+            escape_github_data(&f.message)
         ));
     }
-    out
+    lines.join("\n")
 }
 
 fn render_sarif(findings: &[Finding]) -> Result<String> {
@@ -109,5 +115,22 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
         assert_eq!(parsed["version"], "2.1.0");
         assert_eq!(parsed["runs"][0]["results"][0]["ruleId"], "NONEXISTENT");
+    }
+
+    #[test]
+    fn escapes_github_annotation_newlines_and_percents() {
+        let findings = vec![Finding {
+            rule: RuleId::TautologicalAssert,
+            severity: Severity::Warning,
+            file: PathBuf::from("tests/a.test.ts"),
+            line: 4,
+            message: "100% fake\nsecond line".into(),
+            suggestion: None,
+        }];
+        let rendered = render_findings(&findings, OutputFormat::Github).unwrap();
+        assert_eq!(
+            rendered,
+            "::warning file=tests/a.test.ts,line=4,title=TAUTOLOGICAL_ASSERT::100%25 fake%0Asecond line"
+        );
     }
 }

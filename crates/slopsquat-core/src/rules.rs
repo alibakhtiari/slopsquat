@@ -255,6 +255,22 @@ fn is_js_tautology(expr: &str) -> bool {
             }
         }
     }
+    for prefix in [
+        "assert.equal(",
+        "assert.strictEqual(",
+        "assert.deepEqual(",
+        "assert.deepStrictEqual(",
+    ] {
+        if let Some(inner) = compact
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let args = split_top_level_commas(inner);
+            if args.len() >= 2 && !args[0].is_empty() && args[0] == args[1] {
+                return true;
+            }
+        }
+    }
     false
 }
 
@@ -424,12 +440,10 @@ fn walk_rust_tests(
     findings: &mut Vec<Finding>,
 ) {
     let mut cursor = node.walk();
-    let children: Vec<Node<'_>> = node.children(&mut cursor).collect();
-
     let mut has_test_attr = false;
     let mut has_should_panic = false;
 
-    for child in &children {
+    for child in node.children(&mut cursor) {
         if child.kind() == "attribute_item" {
             if let Ok(attr) = child.utf8_text(src) {
                 if attr.contains("test") {
@@ -445,7 +459,7 @@ fn walk_rust_tests(
         if child.kind() == "function_item" && has_test_attr {
             if let Some(body) = child.child_by_field_name("body") {
                 analyze_rust_test_body(
-                    *child,
+                    child,
                     body,
                     has_should_panic,
                     src,
@@ -462,7 +476,7 @@ fn walk_rust_tests(
             has_should_panic = false;
         }
 
-        walk_rust_tests(*child, src, lines, path, config, findings);
+        walk_rust_tests(child, src, lines, path, config, findings);
     }
 }
 
@@ -658,15 +672,17 @@ test('no assert', () => {
 test('tautology', () => {
   expect(true).toBe(true);
   expect(true).toBeTruthy();
+  assert.strictEqual(foo, foo);
   expect(1).toBe(1); // slopsquat-ignore: TAUTOLOGICAL_ASSERT
 });
 ";
         let findings = check_test_file(&PathBuf::from("src/app.test.ts"), src, &Config::default());
-        assert_eq!(findings.len(), 4);
+        assert_eq!(findings.len(), 5);
         assert_eq!(findings[0].rule, RuleId::EmptyTestBody);
         assert_eq!(findings[1].rule, RuleId::AssertionlessTest);
         assert_eq!(findings[2].rule, RuleId::TautologicalAssert);
         assert_eq!(findings[3].rule, RuleId::TautologicalAssert);
+        assert_eq!(findings[4].rule, RuleId::TautologicalAssert);
     }
 
     #[test]

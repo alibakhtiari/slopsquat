@@ -2,6 +2,8 @@
 
 A fast, single-binary Rust CLI and GitHub Action that catches **AI-hallucinated / slopsquatted dependencies** (`npm`, `PyPI`, `crates.io`) and **hollow AI-generated tests** directly on pull request diffs.
 
+![slopsquat demo](demo.gif)
+
 ## Features
 - **PR-Diff Scoped**: Inspects only newly added manifests and source imports in your diff—fast, low-noise, and friendly to registry rate limits.
 - **Three Ecosystems**: Verifies packages against **npm**, **PyPI**, and **crates.io** (catching nonexistent packages, newly registered typosquats, and suspiciously fresh low-download packages).

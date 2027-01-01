@@ -18,7 +18,7 @@ Type "./target/release/slopsquat check --only tests tests/fixtures/hollow.test.t
 Enter
 Sleep 3s
 
-Type "echo \"exit code: $?\""
+Type 'echo "exit code: $?"'
 Enter
 Sleep 1.5s
 

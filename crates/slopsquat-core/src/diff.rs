@@ -15,12 +15,20 @@ pub fn parse_unified_diff(diff: &str) -> Vec<AddedLine> {
     let mut current_line: usize = 0;
 
     for raw_line in diff.lines() {
-        if let Some(rest) = raw_line.strip_prefix("+++ b/") {
-            current_file = Some(PathBuf::from(rest.trim()));
+        if raw_line.starts_with("diff --git ") {
+            current_file = None;
+            current_line = 0;
+            continue;
+        }
+        if let Some(path) = parse_diff_target_path(raw_line) {
+            current_file = Some(path);
             continue;
         }
         if raw_line.starts_with("+++ /dev/null") {
             current_file = None;
+            continue;
+        }
+        if raw_line.starts_with("--- ") {
             continue;
         }
         if let Some(hunk) = raw_line.strip_prefix("@@ ") {
@@ -47,6 +55,24 @@ pub fn parse_unified_diff(diff: &str) -> Vec<AddedLine> {
     }
 
     results
+}
+
+fn parse_diff_target_path(raw_line: &str) -> Option<PathBuf> {
+    let rest = raw_line.strip_prefix("+++ ")?.trim();
+    if rest == "/dev/null" {
+        return None;
+    }
+    let unquoted = if rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2 {
+        &rest[1..rest.len() - 1]
+    } else {
+        rest
+    };
+    let clean = unquoted.strip_prefix("b/").unwrap_or(unquoted);
+    if clean.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(clean))
+    }
 }
 
 fn parse_hunk_new_start(hunk: &str) -> Option<usize> {
@@ -98,5 +124,22 @@ diff --git a/requirements.txt b/requirements.txt
         assert_eq!(added[0].line, 1);
         assert_eq!(added[1].line, 2);
         assert_eq!(added[1].content, "nonexistent-ai-helper>=1.0");
+    }
+
+    #[test]
+    fn resets_file_on_binary_header_and_handles_quoted_paths() {
+        let sample = "\
+diff --git a/logo.png b/logo.png
+Binary files a/logo.png and b/logo.png differ
+diff --git \"a/dir with spaces/app.ts\" \"b/dir with spaces/app.ts\"
+--- \"a/dir with spaces/app.ts\"
++++ \"b/dir with spaces/app.ts\"
+@@ -0,0 +5,1 @@
++import x from 'foo';
+";
+        let added = parse_unified_diff(sample);
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].file, PathBuf::from("dir with spaces/app.ts"));
+        assert_eq!(added[0].line, 5);
     }
 }

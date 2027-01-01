@@ -1,0 +1,90 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::path::PathBuf;
+use std::process::Command;
+use tempfile::TempDir;
+
+fn slopsquat_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_slopsquat"))
+}
+
+fn fixture_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures")
+        .join(name)
+}
+
+#[test]
+fn cli_check_tests_json_and_exit_codes() {
+    let ts_fixture = fixture_path("hollow.test.ts");
+    let out = Command::new(slopsquat_bin())
+        .args(["check", "--only", "tests", "--format", "json"])
+        .arg(&ts_fixture)
+        .output()
+        .expect("run slopsquat");
+
+    assert_eq!(out.status.code(), Some(1));
+    let findings: Vec<serde_json::Value> =
+        serde_json::from_slice(&out.stdout).expect("valid json findings");
+    assert!(!findings.is_empty());
+
+    // With --fail-on error, warnings alone exit 0
+    let out_err_only = Command::new(slopsquat_bin())
+        .args([
+            "check",
+            "--only",
+            "tests",
+            "--format",
+            "sarif",
+            "--fail-on",
+            "error",
+        ])
+        .arg(&ts_fixture)
+        .output()
+        .expect("run slopsquat sarif");
+    assert_eq!(out_err_only.status.code(), Some(0));
+    let sarif: serde_json::Value =
+        serde_json::from_slice(&out_err_only.stdout).expect("valid sarif");
+    assert_eq!(sarif["version"], "2.1.0");
+}
+
+#[test]
+fn cli_write_and_apply_baseline_suppresses_findings() {
+    let tmp = TempDir::new().expect("tempdir");
+    let baseline = tmp.path().join("baseline.json");
+    let py_fixture = fixture_path("test_hollow.py");
+
+    let write_out = Command::new(slopsquat_bin())
+        .args(["check", "--only", "tests", "--write-baseline"])
+        .arg(&baseline)
+        .arg(&py_fixture)
+        .output()
+        .expect("write baseline");
+    assert_eq!(write_out.status.code(), Some(0));
+    assert!(baseline.is_file());
+
+    let check_out = Command::new(slopsquat_bin())
+        .args(["check", "--only", "tests", "--format", "json", "--baseline"])
+        .arg(&baseline)
+        .arg(&py_fixture)
+        .output()
+        .expect("check with baseline");
+    assert_eq!(check_out.status.code(), Some(0));
+    let remaining: Vec<serde_json::Value> =
+        serde_json::from_slice(&check_out.stdout).expect("valid json");
+    assert!(remaining.is_empty());
+}
+
+#[test]
+fn cli_missing_file_returns_exit_code_2() {
+    let out = Command::new(slopsquat_bin())
+        .args([
+            "check",
+            "--only",
+            "tests",
+            "/nonexistent/does_not_exist_test.rs",
+        ])
+        .output()
+        .expect("run slopsquat");
+    assert_eq!(out.status.code(), Some(2));
+}

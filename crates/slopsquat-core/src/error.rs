@@ -1,30 +1,58 @@
+use std::fmt;
 use std::path::PathBuf;
-use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, SlopsquatError>;
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum SlopsquatError {
-    #[error("failed to read file {path}: {source}")]
     Io {
         path: PathBuf,
-        #[source]
         source: std::io::Error,
     },
-
-    #[error("failed to parse config {path}: {source}")]
     ConfigParse {
         path: PathBuf,
-        #[source]
-        source: toml::de::Error,
+        message: String,
     },
-
-    #[error("git command failed: {0}")]
     Git(String),
+    HttpClient(reqwest::Error),
+    Serialization(serde_json::Error),
+}
 
-    #[error("http client initialization failed: {0}")]
-    HttpClient(#[from] reqwest::Error),
+impl fmt::Display for SlopsquatError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => {
+                write!(f, "failed to read/write file {}: {source}", path.display())
+            }
+            Self::ConfigParse { path, message } => {
+                write!(f, "failed to parse config {}: {message}", path.display())
+            }
+            Self::Git(msg) => write!(f, "git command failed: {msg}"),
+            Self::HttpClient(err) => write!(f, "http client initialization failed: {err}"),
+            Self::Serialization(err) => write!(f, "serialization error: {err}"),
+        }
+    }
+}
 
-    #[error("serialization error: {0}")]
-    Serialization(#[from] serde_json::Error),
+impl std::error::Error for SlopsquatError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::HttpClient(err) => Some(err),
+            Self::Serialization(err) => Some(err),
+            Self::ConfigParse { .. } | Self::Git(_) => None,
+        }
+    }
+}
+
+impl From<reqwest::Error> for SlopsquatError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::HttpClient(err)
+    }
+}
+
+impl From<serde_json::Error> for SlopsquatError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Serialization(err)
+    }
 }

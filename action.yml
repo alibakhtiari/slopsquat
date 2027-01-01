@@ -13,22 +13,97 @@ inputs:
     description: "Output format: terminal, json, sarif, or github"
     required: false
     default: "github"
+  fail_on:
+    description: "Minimum severity to fail: warning or error"
+    required: false
+    default: "warning"
   config:
     description: "Optional path to slopsquat.toml"
     required: false
     default: "slopsquat.toml"
+  baseline:
+    description: "Optional path to JSON baseline file"
+    required: false
+    default: ""
+  version:
+    description: "Release tag to download (e.g., v0.1.0 or latest)"
+    required: false
+    default: "latest"
+  repository:
+    description: "GitHub repository hosting slopsquat release binaries (owner/repo)"
+    required: false
+    default: "${{ github.action_repository }}"
 
 runs:
   using: "composite"
   steps:
+    - name: Install slopsquat binary
+      shell: bash
+      env:
+        SLOPSQUAT_VERSION: ${{ inputs.version }}
+        SLOPSQUAT_REPO: ${{ inputs.repository }}
+      run: |
+        set -euo pipefail
+        if command -v slopsquat >/dev/null 2>&1; then
+          exit 0
+        fi
+
+        OS="$(uname -s)"
+        ARCH="$(uname -m)"
+        case "${OS}:${ARCH}" in
+          Linux:x86_64)  TARGET="x86_64-unknown-linux-gnu"; EXT="tar.gz" ;;
+          Darwin:arm64)  TARGET="aarch64-apple-darwin"; EXT="tar.gz" ;;
+          Darwin:x86_64) TARGET="x86_64-apple-darwin"; EXT="tar.gz" ;;
+          MINGW*:x86_64|MSYS*:x86_64|CYGWIN*:x86_64) TARGET="x86_64-pc-windows-msvc"; EXT="zip" ;;
+          *) echo "Unsupported runner platform: ${OS}/${ARCH}" >&2; exit 2 ;;
+        esac
+
+        REPO="${SLOPSQUAT_REPO:-${GITHUB_REPOSITORY}}"
+        TAG="${SLOPSQUAT_VERSION}"
+        if [ "$TAG" = "latest" ]; then
+          TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
+          if [ -z "$TAG" ]; then
+            echo "Could not resolve latest release tag for ${REPO}" >&2
+            exit 2
+          fi
+        fi
+
+        ARCHIVE="slopsquat-${TAG}-${TARGET}.${EXT}"
+        BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+        TMP_DIR="$(mktemp -d)"
+        curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+        curl -fsSL "${BASE_URL}/${ARCHIVE}.sha256" -o "${TMP_DIR}/${ARCHIVE}.sha256"
+
+        (
+          cd "${TMP_DIR}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c "${ARCHIVE}.sha256"
+          else
+            shasum -a 256 -c "${ARCHIVE}.sha256"
+          fi
+        )
+
+        INSTALL_DIR="${RUNNER_TEMP}/slopsquat-bin"
+        mkdir -p "${INSTALL_DIR}"
+        if [ "$EXT" = "tar.gz" ]; then
+          tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${INSTALL_DIR}"
+          chmod +x "${INSTALL_DIR}/slopsquat"
+        else
+          unzip -o "${TMP_DIR}/${ARCHIVE}" -d "${INSTALL_DIR}"
+        fi
+        echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
+
     - name: Run slopsquat
       shell: bash
       run: |
-        ARGS=(check --only "${{ inputs.only }}" --format "${{ inputs.format }}")
+        ARGS=(check --only "${{ inputs.only }}" --format "${{ inputs.format }}" --fail-on "${{ inputs.fail_on }}")
         if [ -n "${{ inputs.diff }}" ]; then
           ARGS+=(--diff "${{ inputs.diff }}")
         fi
         if [ -f "${{ inputs.config }}" ]; then
           ARGS+=(--config "${{ inputs.config }}")
+        fi
+        if [ -n "${{ inputs.baseline }}" ] && [ -f "${{ inputs.baseline }}" ]; then
+          ARGS+=(--baseline "${{ inputs.baseline }}")
         fi
         slopsquat "${ARGS[@]}"

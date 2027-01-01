@@ -54,6 +54,10 @@ slopsquat check --staged --only deps
 
 # Emit SARIF 2.1.0 for GitHub Code Scanning
 slopsquat check --diff origin/main...HEAD --format sarif > slopsquat.sarif
+
+# Record existing findings to a baseline, then fail only on new ones
+slopsquat check --staged --write-baseline .slopsquat-baseline.json
+slopsquat check --diff origin/main...HEAD --baseline .slopsquat-baseline.json
 ```
 
 ## Configuration (`slopsquat.toml`)

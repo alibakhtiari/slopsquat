@@ -7,7 +7,7 @@ use slopsquat_core::extract::{
 use slopsquat_core::registry::{RegistryCache, RegistryClient, RegistryEndpoints};
 use slopsquat_core::report::render_findings;
 use slopsquat_core::rules::check_test_file;
-use slopsquat_core::{CheckScope, Config, Finding, OutputFormat, Severity};
+use slopsquat_core::{Baseline, CheckScope, Config, Finding, OutputFormat, Severity};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -58,6 +58,14 @@ enum Commands {
         /// Disable local registry cache reads and writes
         #[arg(long)]
         no_cache: bool,
+
+        /// Optional JSON baseline file of pre-existing findings to suppress
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+
+        /// Write current findings to a JSON baseline file and exit 0
+        #[arg(long)]
+        write_baseline: Option<PathBuf>,
 
         /// Explicit files to inspect instead of git diff
         files: Vec<PathBuf>,
@@ -144,6 +152,8 @@ async fn run() -> Result<bool> {
             config,
             cache,
             no_cache,
+            baseline,
+            write_baseline,
             files,
         } => {
             let cfg = Config::load_optional(&config)?;
@@ -226,6 +236,22 @@ async fn run() -> Result<bool> {
                         findings.extend(check_test_file(file, &source, &cfg));
                     }
                 }
+            }
+
+            if let Some(baseline_out) = write_baseline {
+                let snapshot = Baseline::from_findings(&findings);
+                snapshot.save(&baseline_out)?;
+                eprintln!(
+                    "Wrote {} baseline entries to {}",
+                    snapshot.entries.len(),
+                    baseline_out.display()
+                );
+                return Ok(false);
+            }
+
+            if let Some(baseline_path) = baseline {
+                let loaded = Baseline::load(&baseline_path)?;
+                findings = loaded.filter(findings);
             }
 
             let rendered = render_findings(&findings, out_fmt)?;

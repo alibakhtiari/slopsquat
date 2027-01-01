@@ -70,6 +70,7 @@ fn default_rules() -> Vec<String> {
         "ASSERTIONLESS_TEST".to_string(),
         "TAUTOLOGICAL_ASSERT".to_string(),
         "EMPTY_TEST_BODY".to_string(),
+        "SELF_MOCKING_TEST".to_string(),
     ]
 }
 

@@ -115,7 +115,9 @@ fn walk_js_tests(
             .child_by_field_name("function")
             .and_then(|f| f.utf8_text(src).ok())
             .unwrap_or("");
-        if matches!(
+        if matches!(callee, "vi.mock" | "jest.mock" | "mock.module") {
+            check_js_self_mock(node, src, lines, path, config, findings);
+        } else if matches!(
             callee,
             "test" | "it" | "test.only" | "it.only" | "test.concurrent" | "it.concurrent"
         ) {
@@ -282,6 +284,9 @@ fn walk_py_tests(
     config: &Config,
     findings: &mut Vec<Finding>,
 ) {
+    if node.kind() == "call" {
+        check_py_self_mock(node, src, lines, path, config, findings);
+    }
     if node.kind() == "function_definition" {
         let name = node
             .child_by_field_name("name")
@@ -640,6 +645,132 @@ fn count_meaningful_children(node: Node<'_>, ignored_kinds: &[&str]) -> usize {
         .count()
 }
 
+fn test_subject_stem(path: &Path) -> Option<String> {
+    let file_name = path.file_name().and_then(|n| n.to_str())?;
+    let stem = file_name.split('.').next().unwrap_or(file_name).trim();
+    let cleaned = stem
+        .strip_prefix("test_")
+        .or_else(|| stem.strip_suffix("_test"))
+        .unwrap_or(stem)
+        .trim();
+    if cleaned.len() >= 2 && !matches!(cleaned, "index" | "main" | "mod" | "lib" | "test" | "spec")
+    {
+        Some(cleaned.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn check_js_self_mock(
+    node: Node<'_>,
+    src: &[u8],
+    lines: &[&str],
+    path: &Path,
+    config: &Config,
+    findings: &mut Vec<Finding>,
+) {
+    if !rule_enabled(config, RuleId::SelfMockingTest) {
+        return;
+    }
+    let Some(subject) = test_subject_stem(path) else {
+        return;
+    };
+    let Some(args) = node.child_by_field_name("arguments") else {
+        return;
+    };
+    let mut cursor = args.walk();
+    let Some(first_arg) = args.named_children(&mut cursor).next() else {
+        return;
+    };
+    if first_arg.kind() != "string" {
+        return;
+    }
+    let Ok(raw) = first_arg.utf8_text(src) else {
+        return;
+    };
+    let target = raw.trim().trim_matches(['\'', '"', '`']);
+    let target_stem = target
+        .rsplit('/')
+        .next()
+        .unwrap_or(target)
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if target_stem == subject {
+        let line_num = node.start_position().row + 1;
+        if !is_ignored_line(lines, line_num, RuleId::SelfMockingTest) {
+            findings.push(Finding {
+                rule: RuleId::SelfMockingTest,
+                severity: Severity::Warning,
+                file: path.to_path_buf(),
+                line: line_num,
+                message: format!("Test mocks its own unit under test (`{target}`)."),
+                suggestion: Some(
+                    "Mock external I/O boundaries instead of the module under test, or annotate with `// slopsquat-ignore: SELF_MOCKING_TEST`.".into(),
+                ),
+            });
+        }
+    }
+}
+
+fn check_py_self_mock(
+    node: Node<'_>,
+    src: &[u8],
+    lines: &[&str],
+    path: &Path,
+    config: &Config,
+    findings: &mut Vec<Finding>,
+) {
+    if !rule_enabled(config, RuleId::SelfMockingTest) {
+        return;
+    }
+    let Some(subject) = test_subject_stem(path) else {
+        return;
+    };
+    let callee = node
+        .child_by_field_name("function")
+        .and_then(|f| f.utf8_text(src).ok())
+        .unwrap_or("");
+    if !matches!(
+        callee,
+        "patch" | "mock.patch" | "unittest.mock.patch" | "monkeypatch.setattr"
+    ) {
+        return;
+    }
+    let Some(args) = node.child_by_field_name("arguments") else {
+        return;
+    };
+    let mut cursor = args.walk();
+    let Some(first_arg) = args.named_children(&mut cursor).next() else {
+        return;
+    };
+    if first_arg.kind() != "string" {
+        return;
+    }
+    let Ok(raw) = first_arg.utf8_text(src) else {
+        return;
+    };
+    let target = raw.trim().trim_matches(['\'', '"']);
+    let target_first = target.split('.').next().unwrap_or("").to_ascii_lowercase();
+    let target_last = target.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    if target_first == subject || target_last == subject {
+        let line_num = node.start_position().row + 1;
+        if !is_ignored_line(lines, line_num, RuleId::SelfMockingTest) {
+            findings.push(Finding {
+                rule: RuleId::SelfMockingTest,
+                severity: Severity::Warning,
+                file: path.to_path_buf(),
+                line: line_num,
+                message: format!("Python test patches its own unit under test (`{target}`)."),
+                suggestion: Some(
+                    "Patch external dependencies instead of the module under test, or add `# slopsquat-ignore: SELF_MOCKING_TEST`.".into(),
+                ),
+            });
+        }
+    }
+}
+
 fn is_test_file(path: &Path) -> bool {
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if file_name.contains(".test.")
@@ -733,5 +864,36 @@ fn tautology_test() {
         assert_eq!(findings[0].rule, RuleId::EmptyTestBody);
         assert_eq!(findings[1].rule, RuleId::AssertionlessTest);
         assert_eq!(findings[2].rule, RuleId::TautologicalAssert);
+    }
+
+    #[test]
+    fn detects_self_mocking_js_and_python_tests() {
+        let ts_src = "
+vi.mock('./billing');
+test('charges', () => {
+  expect(charge()).toBe(100);
+});
+";
+        let ts_findings = check_test_file(
+            &PathBuf::from("src/billing.test.ts"),
+            ts_src,
+            &Config::default(),
+        );
+        assert_eq!(ts_findings.len(), 1);
+        assert_eq!(ts_findings[0].rule, RuleId::SelfMockingTest);
+
+        let py_src = "
+from unittest.mock import patch
+@patch('billing.charge')
+def test_charge():
+    assert billing.charge() == 100
+";
+        let py_findings = check_test_file(
+            &PathBuf::from("tests/test_billing.py"),
+            py_src,
+            &Config::default(),
+        );
+        assert_eq!(py_findings.len(), 1);
+        assert_eq!(py_findings[0].rule, RuleId::SelfMockingTest);
     }
 }

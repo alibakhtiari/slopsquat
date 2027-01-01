@@ -45,6 +45,7 @@ pub enum RuleId {
     AssertionlessTest,
     TautologicalAssert,
     EmptyTestBody,
+    SelfMockingTest,
 }
 
 impl RuleId {
@@ -56,6 +57,7 @@ impl RuleId {
             Self::AssertionlessTest => "ASSERTIONLESS_TEST",
             Self::TautologicalAssert => "TAUTOLOGICAL_ASSERT",
             Self::EmptyTestBody => "EMPTY_TEST_BODY",
+            Self::SelfMockingTest => "SELF_MOCKING_TEST",
         }
     }
 }

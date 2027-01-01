@@ -1,3 +1,4 @@
+use crate::config::{parse_string_array, parse_toml_entries, parse_toml_string};
 use crate::diff::AddedLine;
 use crate::types::{Ecosystem, PackageRef};
 use std::collections::HashSet;
@@ -6,95 +7,192 @@ use tree_sitter::{Node, Parser};
 
 const NODE_BUILTINS: &[&str] = &[
     "assert",
+    "async_hooks",
     "buffer",
     "child_process",
     "cluster",
+    "console",
+    "constants",
     "crypto",
     "dgram",
+    "diagnostics_channel",
     "dns",
+    "domain",
     "events",
     "fs",
     "http",
     "http2",
     "https",
+    "inspector",
+    "module",
     "net",
     "os",
     "path",
     "perf_hooks",
     "process",
+    "punycode",
     "querystring",
     "readline",
+    "repl",
     "stream",
     "string_decoder",
+    "sys",
+    "test",
     "timers",
     "tls",
+    "trace_events",
     "tty",
     "url",
     "util",
     "v8",
     "vm",
+    "wasi",
     "worker_threads",
     "zlib",
 ];
 
 const PYTHON_STDLIB: &[&str] = &[
+    "__future__",
     "abc",
     "argparse",
+    "ast",
     "asyncio",
     "base64",
+    "bisect",
+    "calendar",
+    "cmath",
+    "codecs",
     "collections",
+    "colorsys",
     "concurrent",
+    "configparser",
     "contextlib",
     "copy",
     "csv",
+    "ctypes",
     "dataclasses",
     "datetime",
     "decimal",
+    "difflib",
+    "dis",
+    "doctest",
     "enum",
+    "errno",
+    "faulthandler",
+    "fcntl",
+    "filecmp",
+    "fnmatch",
+    "fractions",
     "functools",
+    "gc",
+    "getopt",
+    "getpass",
+    "gettext",
     "glob",
+    "gzip",
     "hashlib",
     "heapq",
     "hmac",
+    "html",
     "http",
     "importlib",
     "inspect",
     "io",
+    "ipaddress",
     "itertools",
     "json",
+    "keyword",
+    "linecache",
+    "locale",
     "logging",
+    "lzma",
+    "marshal",
     "math",
+    "mimetypes",
+    "mmap",
     "multiprocessing",
+    "numbers",
+    "operator",
+    "optparse",
     "os",
     "pathlib",
+    "pdb",
     "pickle",
+    "pkgutil",
     "platform",
+    "plistlib",
+    "poplib",
+    "posixpath",
     "pprint",
+    "profile",
+    "pstats",
+    "pwd",
+    "pydoc",
     "queue",
     "random",
     "re",
+    "readline",
+    "reprlib",
+    "resource",
+    "runpy",
+    "sched",
     "secrets",
+    "select",
+    "selectors",
+    "shelve",
+    "shlex",
     "shutil",
     "signal",
+    "site",
+    "smtplib",
     "socket",
+    "socketserver",
     "sqlite3",
     "ssl",
+    "stat",
     "statistics",
     "string",
+    "struct",
     "subprocess",
+    "symtable",
     "sys",
+    "sysconfig",
+    "syslog",
+    "tarfile",
     "tempfile",
+    "termios",
     "textwrap",
     "threading",
     "time",
+    "timeit",
+    "tkinter",
+    "token",
+    "tokenize",
+    "tomllib",
+    "trace",
     "traceback",
+    "tracemalloc",
+    "tty",
+    "turtle",
+    "types",
     "typing",
+    "unicodedata",
     "unittest",
     "urllib",
     "uuid",
+    "venv",
     "warnings",
+    "wave",
+    "weakref",
+    "webbrowser",
+    "wsgiref",
     "xml",
+    "xmlrpc",
+    "zipapp",
     "zipfile",
+    "zipimport",
+    "zlib",
+    "zoneinfo",
 ];
 
 const RUST_BUILTINS: &[&str] = &[
@@ -107,36 +205,51 @@ const RUST_BUILTINS: &[&str] = &[
     "proc_macro",
 ];
 
+fn insert_cargo_package_name(manifest_path: &Path, members: &mut HashSet<String>) {
+    let Ok(raw) = std::fs::read_to_string(manifest_path) else {
+        return;
+    };
+    let Ok(entries) = parse_toml_entries(&raw) else {
+        return;
+    };
+    for entry in entries {
+        if entry.section == "package" && entry.key == "name" {
+            if let Ok(name) = parse_toml_string(&entry.value, entry.line) {
+                members.insert(name.replace('-', "_"));
+                members.insert(name);
+            }
+            break;
+        }
+    }
+}
+
 pub fn discover_workspace_members(repo_dir: &Path) -> HashSet<String> {
     let mut members = HashSet::new();
 
     let cargo_toml = repo_dir.join("Cargo.toml");
     if let Ok(raw) = std::fs::read_to_string(&cargo_toml) {
-        if let Ok(doc) = toml::from_str::<toml::Value>(&raw) {
-            if let Some(name) = doc
-                .get("package")
-                .and_then(|p| p.get("name"))
-                .and_then(|n| n.as_str())
-            {
-                members.insert(name.to_string());
-                members.insert(name.replace('-', "_"));
-            }
-            if let Some(ws_members) = doc
-                .get("workspace")
-                .and_then(|w| w.get("members"))
-                .and_then(|m| m.as_array())
-            {
-                for entry in ws_members.iter().filter_map(|v| v.as_str()) {
-                    let member_manifest = repo_dir.join(entry).join("Cargo.toml");
-                    if let Ok(m_raw) = std::fs::read_to_string(&member_manifest) {
-                        if let Ok(m_doc) = toml::from_str::<toml::Value>(&m_raw) {
-                            if let Some(name) = m_doc
-                                .get("package")
-                                .and_then(|p| p.get("name"))
-                                .and_then(|n| n.as_str())
-                            {
-                                members.insert(name.to_string());
-                                members.insert(name.replace('-', "_"));
+        if let Ok(entries) = parse_toml_entries(&raw) {
+            for entry in &entries {
+                if entry.section == "package" && entry.key == "name" {
+                    if let Ok(name) = parse_toml_string(&entry.value, entry.line) {
+                        members.insert(name.replace('-', "_"));
+                        members.insert(name);
+                    }
+                } else if entry.section == "workspace" && entry.key == "members" {
+                    if let Ok(ws_members) = parse_string_array(&entry.value, entry.line) {
+                        for pattern in ws_members {
+                            if let Some(prefix) = pattern.strip_suffix("/*") {
+                                if let Ok(rd) = std::fs::read_dir(repo_dir.join(prefix)) {
+                                    for child in rd.flatten() {
+                                        let p = child.path().join("Cargo.toml");
+                                        if p.is_file() {
+                                            insert_cargo_package_name(&p, &mut members);
+                                        }
+                                    }
+                                }
+                            } else {
+                                let p = repo_dir.join(&pattern).join("Cargo.toml");
+                                insert_cargo_package_name(&p, &mut members);
                             }
                         }
                     }
@@ -311,7 +424,13 @@ fn extract_js_ast_node(node: Node<'_>, src: &[u8]) -> Vec<String> {
 
 fn normalize_npm_specifier(raw_quoted: &str) -> Option<String> {
     let raw = raw_quoted.trim().trim_matches(['\'', '"', '`']);
-    if raw.is_empty() || raw.starts_with('.') || raw.starts_with('/') || raw.starts_with("node:") {
+    if raw.is_empty()
+        || raw.starts_with('.')
+        || raw.starts_with('/')
+        || raw.starts_with("node:")
+        || raw.starts_with("bun:")
+        || raw.starts_with("deno:")
+    {
         return None;
     }
     let pkg = if raw.starts_with('@') {
@@ -391,7 +510,8 @@ fn extract_rust_ast_node(node: Node<'_>, src: &[u8]) -> Vec<String> {
     let Ok(text) = arg.utf8_text(src) else {
         return Vec::new();
     };
-    let root = text.split("::").next().unwrap_or("").trim();
+    let cleaned = text.trim().trim_start_matches("::");
+    let root = cleaned.split("::").next().unwrap_or("").trim();
     if root.is_empty() || RUST_BUILTINS.contains(&root) {
         return Vec::new();
     }
@@ -451,11 +571,11 @@ fn extract_from_line(file: &Path, line: usize, content: &str) -> Vec<PackageRef>
 }
 
 fn parse_requirements_line(line: &str) -> Option<String> {
-    if line.starts_with('-') {
+    if line.starts_with('-') || line.starts_with("http://") || line.starts_with("https://") {
         return None;
     }
     let pkg = line
-        .split(['=', '>', '<', '~', '!', '[', ';', ' '])
+        .split(['=', '>', '<', '~', '!', '[', ';', ' ', '@'])
         .next()?
         .trim();
     if pkg.is_empty() {
@@ -495,7 +615,14 @@ fn parse_cargo_dep_line(line: &str) -> Option<String> {
             | "strip"
             | "panic"
             | "rust-version"
+            | "repository"
+            | "homepage"
+            | "documentation"
+            | "readme"
     ) {
+        return None;
+    }
+    if rhs.starts_with('{') && (rhs.contains("path =") || rhs.contains("git =")) {
         return None;
     }
     if rhs.starts_with('"') || rhs.starts_with('{') {
@@ -511,6 +638,15 @@ fn parse_package_json_dep_line(line: &str) -> Option<String> {
     let key = lhs.trim().trim_matches('"');
     let val = rhs.trim().trim_matches('"');
     if key.is_empty() || val.is_empty() {
+        return None;
+    }
+    if val.starts_with("workspace:")
+        || val.starts_with("file:")
+        || val.starts_with("link:")
+        || val.starts_with("git+")
+        || val.starts_with("http://")
+        || val.starts_with("https://")
+    {
         return None;
     }
     let looks_like_semver = val.starts_with('^')
@@ -529,6 +665,7 @@ fn parse_package_json_dep_line(line: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use tempfile::TempDir;
 
     #[test]
     fn extracts_ts_py_rust_imports_via_tree_sitter_and_filters_stdlibs() {
@@ -550,6 +687,7 @@ const x = require('@scope/real-pkg/subpath');
 
         let py_src = "\
 import json
+import tomllib
 from .local import helper
 from fake_ml_utils.core import run
 ";
@@ -561,7 +699,7 @@ from fake_ml_utils.core import run
         let rs_src = "\
 use std::collections::HashMap;
 use crate::config::Config;
-use fake_rust_crate::Widget;
+use ::fake_rust_crate::Widget;
 ";
         let rs_pkgs = extract_imports_from_source(
             &PathBuf::from("src/lib.rs"),
@@ -589,5 +727,54 @@ import newPkg from 'new-pkg';
         );
         assert_eq!(pkgs.len(), 1);
         assert_eq!(pkgs[0].name, "new-pkg");
+    }
+
+    #[test]
+    fn skips_local_path_and_workspace_dependencies() {
+        assert_eq!(
+            parse_cargo_dep_line("my-core = { path = \"../my-core\" }"),
+            None
+        );
+        assert_eq!(
+            parse_cargo_dep_line("forked = { git = \"https://github.com/org/repo\" }"),
+            None
+        );
+        assert_eq!(
+            parse_cargo_dep_line("serde = \"1.0\""),
+            Some("serde".into())
+        );
+        assert_eq!(
+            parse_package_json_dep_line("\"@org/ui\": \"workspace:*\","),
+            None
+        );
+        assert_eq!(
+            parse_package_json_dep_line("\"local\": \"file:../local\","),
+            None
+        );
+        assert_eq!(
+            parse_package_json_dep_line("\"zod\": \"^3.23.0\","),
+            Some("zod".into())
+        );
+    }
+
+    #[test]
+    fn discovers_glob_workspace_members() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        let member_dir = tmp.path().join("crates").join("my-lib");
+        std::fs::create_dir_all(&member_dir).unwrap();
+        std::fs::write(
+            member_dir.join("Cargo.toml"),
+            "[package]\nname = \"my-lib\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let members = discover_workspace_members(tmp.path());
+        assert!(members.contains("my-lib"));
+        assert!(members.contains("my_lib"));
     }
 }

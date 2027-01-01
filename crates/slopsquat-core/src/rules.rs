@@ -1,0 +1,653 @@
+use crate::config::Config;
+use crate::types::{Finding, RuleId, Severity};
+use std::path::Path;
+use tree_sitter::{Node, Parser};
+
+const JS_ASSERT_CALLEES: &[&str] = &[
+    "expect",
+    "assert",
+    "assertEquals",
+    "assertStrictEquals",
+    "assertThrows",
+    "assertRejects",
+    "should",
+];
+
+const PY_ASSERT_PREFIXES: &[&str] = &["assert", "pytest.raises", "pytest.warns", "self.assert"];
+
+const RUST_ASSERT_MACROS: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "assert_matches",
+];
+
+pub fn check_test_file(path: &Path, source: &str, config: &Config) -> Vec<Finding> {
+    if !config.tests.enabled || !is_test_file(path) {
+        return Vec::new();
+    }
+
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let lang = match ext {
+        "ts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        "js" | "jsx" | "mjs" | "cjs" => tree_sitter_javascript::LANGUAGE.into(),
+        "py" => tree_sitter_python::LANGUAGE.into(),
+        "rs" => tree_sitter_rust::LANGUAGE.into(),
+        _ => return Vec::new(),
+    };
+
+    let mut parser = Parser::new();
+    if parser.set_language(&lang).is_err() {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return Vec::new();
+    };
+
+    let lines: Vec<&str> = source.lines().collect();
+    let mut findings = Vec::new();
+
+    match ext {
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => {
+            walk_js_tests(
+                tree.root_node(),
+                source.as_bytes(),
+                &lines,
+                path,
+                config,
+                &mut findings,
+            );
+        }
+        "py" => {
+            walk_py_tests(
+                tree.root_node(),
+                source.as_bytes(),
+                &lines,
+                path,
+                config,
+                &mut findings,
+            );
+        }
+        "rs" => {
+            walk_rust_tests(
+                tree.root_node(),
+                source.as_bytes(),
+                &lines,
+                path,
+                config,
+                &mut findings,
+            );
+        }
+        _ => {}
+    }
+
+    findings
+}
+
+fn rule_enabled(config: &Config, rule: RuleId) -> bool {
+    config.tests.rules.iter().any(|r| r == rule.as_str())
+}
+
+fn is_ignored_line(lines: &[&str], line_1_based: usize, rule: RuleId) -> bool {
+    let idx = line_1_based.saturating_sub(1);
+    let check =
+        |l: &str| l.contains("slopsquat-ignore") && (!l.contains(':') || l.contains(rule.as_str()));
+    if lines.get(idx).is_some_and(|l| check(l)) {
+        return true;
+    }
+    idx > 0 && lines.get(idx - 1).is_some_and(|l| check(l))
+}
+
+fn walk_js_tests(
+    node: Node<'_>,
+    src: &[u8],
+    lines: &[&str],
+    path: &Path,
+    config: &Config,
+    findings: &mut Vec<Finding>,
+) {
+    if node.kind() == "call_expression" {
+        let callee = node
+            .child_by_field_name("function")
+            .and_then(|f| f.utf8_text(src).ok())
+            .unwrap_or("");
+        if matches!(callee, "test" | "it" | "test.only" | "it.only") {
+            if let Some(args) = node.child_by_field_name("arguments") {
+                let mut cursor = args.walk();
+                for arg in args.named_children(&mut cursor) {
+                    if matches!(arg.kind(), "arrow_function" | "function_expression") {
+                        if let Some(body) = arg.child_by_field_name("body") {
+                            analyze_js_test_body(node, body, src, lines, path, config, findings);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        walk_js_tests(child, src, lines, path, config, findings);
+    }
+}
+
+fn analyze_js_test_body(
+    test_node: Node<'_>,
+    body: Node<'_>,
+    src: &[u8],
+    lines: &[&str],
+    path: &Path,
+    config: &Config,
+    findings: &mut Vec<Finding>,
+) {
+    let start_line = test_node.start_position().row + 1;
+    let stmt_count = count_meaningful_children(body, &["comment"]);
+
+    if body.kind() == "statement_block" && stmt_count == 0 {
+        if rule_enabled(config, RuleId::EmptyTestBody)
+            && !is_ignored_line(lines, start_line, RuleId::EmptyTestBody)
+        {
+            findings.push(Finding {
+                rule: RuleId::EmptyTestBody,
+                severity: Severity::Warning,
+                file: path.to_path_buf(),
+                line: start_line,
+                message: "Empty test body with no statements.".into(),
+                suggestion: Some(
+                    "Implement test assertions or remove the placeholder test.".into(),
+                ),
+            });
+        }
+        return;
+    }
+
+    let mut has_assertion = false;
+    inspect_js_assertions(body, src, lines, path, config, &mut has_assertion, findings);
+
+    if !has_assertion
+        && rule_enabled(config, RuleId::AssertionlessTest)
+        && !is_ignored_line(lines, start_line, RuleId::AssertionlessTest)
+    {
+        findings.push(Finding {
+            rule: RuleId::AssertionlessTest,
+            severity: Severity::Warning,
+            file: path.to_path_buf(),
+            line: start_line,
+            message: "Test body contains no assertions.".into(),
+            suggestion: Some(
+                "Add an `expect(...)` / `assert(...)` check or annotate with `// slopsquat-ignore: ASSERTIONLESS_TEST`."
+                    .into(),
+            ),
+        });
+    }
+}
+
+fn inspect_js_assertions(
+    node: Node<'_>,
+    src: &[u8],
+    lines: &[&str],
+    path: &Path,
+    config: &Config,
+    has_assertion: &mut bool,
+    findings: &mut Vec<Finding>,
+) {
+    if node.kind() == "call_expression" {
+        if let Ok(full_text) = node.utf8_text(src) {
+            let trimmed = full_text.trim();
+            if JS_ASSERT_CALLEES.iter().any(|c| trimmed.starts_with(c)) {
+                *has_assertion = true;
+            }
+            if is_js_tautology(trimmed) {
+                let line_num = node.start_position().row + 1;
+                if rule_enabled(config, RuleId::TautologicalAssert)
+                    && !is_ignored_line(lines, line_num, RuleId::TautologicalAssert)
+                {
+                    findings.push(Finding {
+                        rule: RuleId::TautologicalAssert,
+                        severity: Severity::Warning,
+                        file: path.to_path_buf(),
+                        line: line_num,
+                        message: format!("Tautological assertion detected: `{trimmed}`"),
+                        suggestion: Some(
+                            "Assert against real behavior under test instead of constant equality."
+                                .into(),
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        inspect_js_assertions(child, src, lines, path, config, has_assertion, findings);
+    }
+}
+
+fn is_js_tautology(expr: &str) -> bool {
+    let compact: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+    if let Some(rest) = compact.strip_prefix("expect(") {
+        if let Some((lhs, matcher_rest)) = rest.split_once(").") {
+            for matcher in ["toBe(", "toEqual(", "toStrictEqual("] {
+                if let Some(rhs_rest) = matcher_rest.strip_prefix(matcher) {
+                    if let Some(rhs) = rhs_rest.strip_suffix(')') {
+                        if !lhs.is_empty() && lhs == rhs {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn walk_py_tests(
+    node: Node<'_>,
+    src: &[u8],
+    lines: &[&str],
+    path: &Path,
+    config: &Config,
+    findings: &mut Vec<Finding>,
+) {
+    if node.kind() == "function_definition" {
+        let name = node
+            .child_by_field_name("name")
+            .and_then(|n| n.utf8_text(src).ok())
+            .unwrap_or("");
+        if name.starts_with("test_") {
+            if let Some(body) = node.child_by_field_name("body") {
+                analyze_py_test_body(node, body, src, lines, path, config, findings);
+            }
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        walk_py_tests(child, src, lines, path, config, findings);
+    }
+}
+
+fn analyze_py_test_body(
+    fn_node: Node<'_>,
+    body: Node<'_>,
+    src: &[u8],
+    lines: &[&str],
+    path: &Path,
+    config: &Config,
+    findings: &mut Vec<Finding>,
+) {
+    let start_line = fn_node.start_position().row + 1;
+    let meaningful: Vec<Node<'_>> = {
+        let mut cursor = body.walk();
+        body.named_children(&mut cursor)
+            .filter(|c| c.kind() != "comment")
+            .collect()
+    };
+
+    let only_pass_or_ellipsis = meaningful.is_empty()
+        || meaningful.iter().all(|c| {
+            c.kind() == "pass_statement"
+                || (c.kind() == "expression_statement"
+                    && c.utf8_text(src)
+                        .ok()
+                        .is_some_and(|t| t.trim() == "..." || t.trim().starts_with("\"\"\"")))
+        });
+
+    if only_pass_or_ellipsis {
+        if rule_enabled(config, RuleId::EmptyTestBody)
+            && !is_ignored_line(lines, start_line, RuleId::EmptyTestBody)
+        {
+            findings.push(Finding {
+                rule: RuleId::EmptyTestBody,
+                severity: Severity::Warning,
+                file: path.to_path_buf(),
+                line: start_line,
+                message: "Empty Python test body (`pass` or placeholder only).".into(),
+                suggestion: Some(
+                    "Implement test assertions or remove the placeholder test.".into(),
+                ),
+            });
+        }
+        return;
+    }
+
+    let mut has_assertion = false;
+    inspect_py_assertions(body, src, lines, path, config, &mut has_assertion, findings);
+
+    if !has_assertion
+        && rule_enabled(config, RuleId::AssertionlessTest)
+        && !is_ignored_line(lines, start_line, RuleId::AssertionlessTest)
+    {
+        findings.push(Finding {
+            rule: RuleId::AssertionlessTest,
+            severity: Severity::Warning,
+            file: path.to_path_buf(),
+            line: start_line,
+            message: "Python test contains no `assert` or `pytest.raises` checks.".into(),
+            suggestion: Some(
+                "Add an assertion or `# slopsquat-ignore: ASSERTIONLESS_TEST`.".into(),
+            ),
+        });
+    }
+}
+
+fn inspect_py_assertions(
+    node: Node<'_>,
+    src: &[u8],
+    lines: &[&str],
+    path: &Path,
+    config: &Config,
+    has_assertion: &mut bool,
+    findings: &mut Vec<Finding>,
+) {
+    if node.kind() == "assert_statement" {
+        *has_assertion = true;
+        if let Ok(text) = node.utf8_text(src) {
+            let trimmed = text.trim();
+            if is_py_tautology(trimmed) {
+                let line_num = node.start_position().row + 1;
+                if rule_enabled(config, RuleId::TautologicalAssert)
+                    && !is_ignored_line(lines, line_num, RuleId::TautologicalAssert)
+                {
+                    findings.push(Finding {
+                        rule: RuleId::TautologicalAssert,
+                        severity: Severity::Warning,
+                        file: path.to_path_buf(),
+                        line: line_num,
+                        message: format!("Tautological Python assertion: `{trimmed}`"),
+                        suggestion: Some("Assert against actual computed output.".into()),
+                    });
+                }
+            }
+        }
+    } else if node.kind() == "call" {
+        if let Ok(text) = node.utf8_text(src) {
+            if PY_ASSERT_PREFIXES
+                .iter()
+                .any(|p| text.trim().starts_with(p))
+            {
+                *has_assertion = true;
+            }
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        inspect_py_assertions(child, src, lines, path, config, has_assertion, findings);
+    }
+}
+
+fn is_py_tautology(stmt: &str) -> bool {
+    let expr = stmt.strip_prefix("assert").unwrap_or("").trim();
+    if expr == "True" || expr == "1" {
+        return true;
+    }
+    if let Some((lhs, rhs)) = expr.split_once("==") {
+        let l = lhs.trim();
+        let r = rhs.trim();
+        if !l.is_empty() && l == r {
+            return true;
+        }
+    }
+    false
+}
+
+fn walk_rust_tests(
+    node: Node<'_>,
+    src: &[u8],
+    lines: &[&str],
+    path: &Path,
+    config: &Config,
+    findings: &mut Vec<Finding>,
+) {
+    let mut cursor = node.walk();
+    let children: Vec<Node<'_>> = node.children(&mut cursor).collect();
+
+    let mut has_test_attr = false;
+    let mut has_should_panic = false;
+
+    for child in &children {
+        if child.kind() == "attribute_item" {
+            if let Ok(attr) = child.utf8_text(src) {
+                if attr.contains("test") {
+                    has_test_attr = true;
+                }
+                if attr.contains("should_panic") {
+                    has_should_panic = true;
+                }
+            }
+            continue;
+        }
+
+        if child.kind() == "function_item" && has_test_attr {
+            if let Some(body) = child.child_by_field_name("body") {
+                analyze_rust_test_body(
+                    *child,
+                    body,
+                    has_should_panic,
+                    src,
+                    lines,
+                    path,
+                    config,
+                    findings,
+                );
+            }
+            has_test_attr = false;
+            has_should_panic = false;
+        } else if child.kind() != "line_comment" && child.kind() != "block_comment" {
+            has_test_attr = false;
+            has_should_panic = false;
+        }
+
+        walk_rust_tests(*child, src, lines, path, config, findings);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_rust_test_body(
+    fn_node: Node<'_>,
+    body: Node<'_>,
+    has_should_panic: bool,
+    src: &[u8],
+    lines: &[&str],
+    path: &Path,
+    config: &Config,
+    findings: &mut Vec<Finding>,
+) {
+    let start_line = fn_node.start_position().row + 1;
+    let stmt_count = count_meaningful_children(body, &["line_comment", "block_comment"]);
+
+    if stmt_count == 0 {
+        if rule_enabled(config, RuleId::EmptyTestBody)
+            && !is_ignored_line(lines, start_line, RuleId::EmptyTestBody)
+        {
+            findings.push(Finding {
+                rule: RuleId::EmptyTestBody,
+                severity: Severity::Warning,
+                file: path.to_path_buf(),
+                line: start_line,
+                message: "Empty Rust `#[test]` body.".into(),
+                suggestion: Some("Add assertions or remove the empty test.".into()),
+            });
+        }
+        return;
+    }
+
+    let mut has_assertion = has_should_panic;
+    inspect_rust_assertions(body, src, lines, path, config, &mut has_assertion, findings);
+
+    if !has_assertion
+        && rule_enabled(config, RuleId::AssertionlessTest)
+        && !is_ignored_line(lines, start_line, RuleId::AssertionlessTest)
+    {
+        findings.push(Finding {
+            rule: RuleId::AssertionlessTest,
+            severity: Severity::Warning,
+            file: path.to_path_buf(),
+            line: start_line,
+            message: "Rust `#[test]` contains no `assert*!` macros or `#[should_panic]`.".into(),
+            suggestion: Some(
+                "Add an `assert*!` check or `// slopsquat-ignore: ASSERTIONLESS_TEST`.".into(),
+            ),
+        });
+    }
+}
+
+fn inspect_rust_assertions(
+    node: Node<'_>,
+    src: &[u8],
+    lines: &[&str],
+    path: &Path,
+    config: &Config,
+    has_assertion: &mut bool,
+    findings: &mut Vec<Finding>,
+) {
+    if node.kind() == "macro_invocation" {
+        let macro_name = node
+            .child_by_field_name("macro")
+            .and_then(|m| m.utf8_text(src).ok())
+            .unwrap_or("");
+        if RUST_ASSERT_MACROS.contains(&macro_name) {
+            *has_assertion = true;
+            if let Ok(full_text) = node.utf8_text(src) {
+                let trimmed = full_text.trim();
+                if is_rust_tautology(macro_name, trimmed) {
+                    let line_num = node.start_position().row + 1;
+                    if rule_enabled(config, RuleId::TautologicalAssert)
+                        && !is_ignored_line(lines, line_num, RuleId::TautologicalAssert)
+                    {
+                        findings.push(Finding {
+                            rule: RuleId::TautologicalAssert,
+                            severity: Severity::Warning,
+                            file: path.to_path_buf(),
+                            line: line_num,
+                            message: format!("Tautological Rust assertion: `{trimmed}`"),
+                            suggestion: Some("Assert against computed behavior under test.".into()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        inspect_rust_assertions(child, src, lines, path, config, has_assertion, findings);
+    }
+}
+
+fn is_rust_tautology(macro_name: &str, full_text: &str) -> bool {
+    let compact: String = full_text.chars().filter(|c| !c.is_whitespace()).collect();
+    if macro_name == "assert" && compact == "assert!(true)" {
+        return true;
+    }
+    if macro_name == "assert_eq" {
+        if let Some(inner) = compact
+            .strip_prefix("assert_eq!(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            if let Some((lhs, rhs)) = inner.split_once(',') {
+                if !lhs.is_empty() && lhs == rhs {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn count_meaningful_children(node: Node<'_>, ignored_kinds: &[&str]) -> usize {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|c| !ignored_kinds.contains(&c.kind()))
+        .count()
+}
+
+fn is_test_file(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.contains(".test.")
+        || s.contains(".spec.")
+        || s.contains("test_")
+        || s.ends_with("_test.rs")
+        || s.ends_with("_test.py")
+        || s.contains("/tests/")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn detects_ts_empty_assertionless_and_tautological_tests() {
+        let src = "\
+test('empty', () => {});
+test('no assert', () => {
+  const x = 1 + 1;
+});
+test('tautology', () => {
+  expect(true).toBe(true);
+  expect(1).toBe(1); // slopsquat-ignore: TAUTOLOGICAL_ASSERT
+});
+";
+        let findings = check_test_file(&PathBuf::from("src/app.test.ts"), src, &Config::default());
+        assert_eq!(findings.len(), 3);
+        assert_eq!(findings[0].rule, RuleId::EmptyTestBody);
+        assert_eq!(findings[1].rule, RuleId::AssertionlessTest);
+        assert_eq!(findings[2].rule, RuleId::TautologicalAssert);
+    }
+
+    #[test]
+    fn detects_python_hollow_tests() {
+        let src = "\
+def test_empty():
+    pass
+
+def test_no_assert():
+    value = 42
+
+def test_tautology():
+    assert True
+";
+        let findings = check_test_file(&PathBuf::from("test_sample.py"), src, &Config::default());
+        assert_eq!(findings.len(), 3);
+        assert_eq!(findings[0].rule, RuleId::EmptyTestBody);
+        assert_eq!(findings[1].rule, RuleId::AssertionlessTest);
+        assert_eq!(findings[2].rule, RuleId::TautologicalAssert);
+    }
+
+    #[test]
+    fn detects_rust_hollow_tests_and_allows_should_panic() {
+        let src = "\
+#[test]
+fn empty_test() {}
+
+#[test]
+fn no_assert_test() {
+    let x = 2 + 2;
+}
+
+#[test]
+#[should_panic]
+fn panics_as_expected() {
+    panic!(\"boom\");
+}
+
+#[test]
+fn tautology_test() {
+    assert_eq!(1, 1);
+}
+";
+        let findings = check_test_file(&PathBuf::from("src/foo_test.rs"), src, &Config::default());
+        assert_eq!(findings.len(), 3);
+        assert_eq!(findings[0].rule, RuleId::EmptyTestBody);
+        assert_eq!(findings[1].rule, RuleId::AssertionlessTest);
+        assert_eq!(findings[2].rule, RuleId::TautologicalAssert);
+    }
+}

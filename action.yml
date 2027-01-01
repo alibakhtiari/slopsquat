@@ -1,0 +1,34 @@
+name: "Slopsquat Guard"
+description: "Check PR diffs for AI-hallucinated dependencies (npm, PyPI, crates.io) and hollow tests"
+inputs:
+  diff:
+    description: "Git diff range to inspect (e.g., origin/main...HEAD)"
+    required: false
+    default: ""
+  only:
+    description: "Rule suite filter: all, deps, or tests"
+    required: false
+    default: "all"
+  format:
+    description: "Output format: terminal, json, sarif, or github"
+    required: false
+    default: "github"
+  config:
+    description: "Optional path to slopsquat.toml"
+    required: false
+    default: "slopsquat.toml"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run slopsquat
+      shell: bash
+      run: |
+        ARGS=(check --only "${{ inputs.only }}" --format "${{ inputs.format }}")
+        if [ -n "${{ inputs.diff }}" ]; then
+          ARGS+=(--diff "${{ inputs.diff }}")
+        fi
+        if [ -f "${{ inputs.config }}" ]; then
+          ARGS+=(--config "${{ inputs.config }}")
+        fi
+        slopsquat "${ARGS[@]}"

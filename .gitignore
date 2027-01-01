@@ -1,0 +1,6 @@
+/target
+Cargo.lock
+.slopsquat-cache.json
+*.sarif
+.DS_Store
+.env

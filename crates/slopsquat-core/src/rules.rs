@@ -115,7 +115,10 @@ fn walk_js_tests(
             .child_by_field_name("function")
             .and_then(|f| f.utf8_text(src).ok())
             .unwrap_or("");
-        if matches!(callee, "test" | "it" | "test.only" | "it.only") {
+        if matches!(
+            callee,
+            "test" | "it" | "test.only" | "it.only" | "test.concurrent" | "it.concurrent"
+        ) {
             if let Some(args) = node.child_by_field_name("arguments") {
                 let mut cursor = args.walk();
                 for arg in args.named_children(&mut cursor) {
@@ -230,6 +233,15 @@ fn inspect_js_assertions(
 
 fn is_js_tautology(expr: &str) -> bool {
     let compact: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+    if matches!(
+        compact.as_str(),
+        "expect(true).toBeTruthy()"
+            | "expect(false).toBeFalsy()"
+            | "assert(true)"
+            | "assert.ok(true)"
+    ) {
+        return true;
+    }
     if let Some(rest) = compact.strip_prefix("expect(") {
         if let Some((lhs, matcher_rest)) = rest.split_once(").") {
             for matcher in ["toBe(", "toEqual(", "toStrictEqual("] {
@@ -383,7 +395,13 @@ fn inspect_py_assertions(
 }
 
 fn is_py_tautology(stmt: &str) -> bool {
-    let expr = stmt.strip_prefix("assert").unwrap_or("").trim();
+    let body = stmt.strip_prefix("assert").unwrap_or("").trim();
+    // Strip optional trailing `, "failure message"` outside parentheses
+    let expr = split_top_level_commas(body)
+        .into_iter()
+        .next()
+        .unwrap_or(body)
+        .trim();
     if expr == "True" || expr == "1" {
         return true;
     }
@@ -543,22 +561,62 @@ fn inspect_rust_assertions(
 
 fn is_rust_tautology(macro_name: &str, full_text: &str) -> bool {
     let compact: String = full_text.chars().filter(|c| !c.is_whitespace()).collect();
-    if macro_name == "assert" && compact == "assert!(true)" {
-        return true;
+    if macro_name == "assert" {
+        if let Some(inner) = compact
+            .strip_prefix("assert!(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let first = split_top_level_commas(inner)
+                .into_iter()
+                .next()
+                .unwrap_or("");
+            if first == "true" {
+                return true;
+            }
+        }
     }
     if macro_name == "assert_eq" {
         if let Some(inner) = compact
             .strip_prefix("assert_eq!(")
             .and_then(|s| s.strip_suffix(')'))
         {
-            if let Some((lhs, rhs)) = inner.split_once(',') {
-                if !lhs.is_empty() && lhs == rhs {
-                    return true;
-                }
+            let args = split_top_level_commas(inner);
+            if args.len() >= 2 && !args[0].is_empty() && args[0] == args[1] {
+                return true;
             }
         }
     }
     false
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut start = 0;
+
+    for (i, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double || in_single => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '(' | '[' | '{' if !in_double && !in_single => depth += 1,
+            ')' | ']' | '}' if !in_double && !in_single => depth -= 1,
+            ',' if depth == 0 && !in_double && !in_single => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
 }
 
 fn count_meaningful_children(node: Node<'_>, ignored_kinds: &[&str]) -> usize {
@@ -569,13 +627,19 @@ fn count_meaningful_children(node: Node<'_>, ignored_kinds: &[&str]) -> usize {
 }
 
 fn is_test_file(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    s.contains(".test.")
-        || s.contains(".spec.")
-        || s.contains("test_")
-        || s.ends_with("_test.rs")
-        || s.ends_with("_test.py")
-        || s.contains("/tests/")
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if file_name.contains(".test.")
+        || file_name.contains(".spec.")
+        || file_name.starts_with("test_")
+        || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_test.py")
+    {
+        return true;
+    }
+    path.components().any(|c| {
+        let s = c.as_os_str();
+        s == "tests" || s == "__tests__"
+    })
 }
 
 #[cfg(test)]
@@ -593,14 +657,16 @@ test('no assert', () => {
 });
 test('tautology', () => {
   expect(true).toBe(true);
+  expect(true).toBeTruthy();
   expect(1).toBe(1); // slopsquat-ignore: TAUTOLOGICAL_ASSERT
 });
 ";
         let findings = check_test_file(&PathBuf::from("src/app.test.ts"), src, &Config::default());
-        assert_eq!(findings.len(), 3);
+        assert_eq!(findings.len(), 4);
         assert_eq!(findings[0].rule, RuleId::EmptyTestBody);
         assert_eq!(findings[1].rule, RuleId::AssertionlessTest);
         assert_eq!(findings[2].rule, RuleId::TautologicalAssert);
+        assert_eq!(findings[3].rule, RuleId::TautologicalAssert);
     }
 
     #[test]
@@ -613,13 +679,15 @@ def test_no_assert():
     value = 42
 
 def test_tautology():
-    assert True
+    assert True, \"always passes\"
+    assert 1 == 1, \"still tautological\"
 ";
         let findings = check_test_file(&PathBuf::from("test_sample.py"), src, &Config::default());
-        assert_eq!(findings.len(), 3);
+        assert_eq!(findings.len(), 4);
         assert_eq!(findings[0].rule, RuleId::EmptyTestBody);
         assert_eq!(findings[1].rule, RuleId::AssertionlessTest);
         assert_eq!(findings[2].rule, RuleId::TautologicalAssert);
+        assert_eq!(findings[3].rule, RuleId::TautologicalAssert);
     }
 
     #[test]
@@ -641,7 +709,7 @@ fn panics_as_expected() {
 
 #[test]
 fn tautology_test() {
-    assert_eq!(1, 1);
+    assert_eq!(1, 1, \"with message\");
 }
 ";
         let findings = check_test_file(&PathBuf::from("src/foo_test.rs"), src, &Config::default());

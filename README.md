@@ -71,7 +71,7 @@ allow_packages = ["internal-sdk"]
 
 [tests]
 enabled = true
-rules = ["ASSERTIONLESS_TEST", "TAUTOLOGICAL_ASSERT", "EMPTY_TEST_BODY"]
+rules = ["ASSERTIONLESS_TEST", "TAUTOLOGICAL_ASSERT", "EMPTY_TEST_BODY", "SELF_MOCKING_TEST"]
 ```
 
 ## Exit Codes

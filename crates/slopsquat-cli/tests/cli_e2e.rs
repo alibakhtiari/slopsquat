@@ -133,3 +133,29 @@ fn cli_missing_file_returns_exit_code_2() {
         .expect("run slopsquat");
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn cli_sarif_schema_and_crlf_self_mocking_rule() {
+    let tmp = TempDir::new().expect("tempdir");
+    let test_file = tmp.path().join("auth.test.ts");
+    let crlf_src = "import { login } from './auth';\r\nvi.mock('./auth');\r\ntest('logs in', () => {\r\n  expect(login('a')).toBeTruthy();\r\n});\r\n";
+    std::fs::write(&test_file, crlf_src).unwrap();
+
+    let out = Command::new(slopsquat_bin())
+        .args(["check", "--only", "tests", "--format", "sarif"])
+        .arg(&test_file)
+        .output()
+        .expect("run slopsquat sarif on crlf");
+    assert_eq!(out.status.code(), Some(1));
+
+    let sarif: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid sarif json");
+    assert_eq!(sarif["version"], "2.1.0");
+    let runs = sarif["runs"].as_array().expect("runs array");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["tool"]["driver"]["name"], "slopsquat");
+    let results = runs[0]["results"].as_array().expect("results array");
+    assert!(
+        results.iter().any(|r| r["ruleId"] == "SELF_MOCKING_TEST"),
+        "expected SELF_MOCKING_TEST in SARIF results: {results:?}"
+    );
+}

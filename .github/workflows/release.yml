@@ -1,17 +1,25 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.2)"
+        required: true
+        type: string
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -22,7 +30,7 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
-          - os: macos-15-intel
+          - os: macos-latest
             target: x86_64-apple-darwin
             archive: tar.gz
           - os: windows-latest
@@ -31,6 +39,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -45,7 +55,7 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           BIN="target/${{ matrix.target }}/release/slopsquat"
-          OUT="slopsquat-${{ github.ref_name }}-${{ matrix.target }}.tar.gz"
+          OUT="slopsquat-${{ inputs.tag }}-${{ matrix.target }}.tar.gz"
           tar -czf "$OUT" -C "$(dirname "$BIN")" "$(basename "$BIN")"
           shasum -a 256 "$OUT" > "${OUT}.sha256"
 
@@ -54,7 +64,7 @@ jobs:
         shell: pwsh
         run: |
           $bin = "target/${{ matrix.target }}/release/slopsquat.exe"
-          $out = "slopsquat-${{ github.ref_name }}-${{ matrix.target }}.zip"
+          $out = "slopsquat-${{ inputs.tag }}-${{ matrix.target }}.zip"
           Compress-Archive -Path $bin -DestinationPath $out
           $hash = (Get-FileHash $out -Algorithm SHA256).Hash.ToLower()
           "$hash  $out" | Out-File -Encoding ascii "$out.sha256"
@@ -62,6 +72,7 @@ jobs:
       - name: Upload release artifacts
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag }}
           files: |
-            slopsquat-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive }}
-            slopsquat-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive }}.sha256
+            slopsquat-${{ inputs.tag }}-${{ matrix.target }}.${{ matrix.archive }}
+            slopsquat-${{ inputs.tag }}-${{ matrix.target }}.${{ matrix.archive }}.sha256

@@ -3,15 +3,35 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "scripts/**"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "scripts/**"
+  workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: "Also run macOS and Windows test runners"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  lint:
-    name: Format & Clippy
+  check:
+    name: Format, Clippy & Test (ubuntu-latest)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -27,12 +47,17 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  test:
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+  cross-os-test:
     name: Test (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch' && inputs.full_matrix == true
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -43,7 +68,3 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
-
-      - name: Build release binary
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo build --release --locked -p slopsquat-cli

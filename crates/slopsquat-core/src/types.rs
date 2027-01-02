@@ -86,6 +86,18 @@ pub struct Finding {
     pub suggestion: Option<String>,
 }
 
+impl Finding {
+    pub fn sort_deterministic(findings: &mut [Self]) {
+        findings.sort_by(|a, b| {
+            a.file
+                .cmp(&b.file)
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.rule.as_str().cmp(b.rule.as_str()))
+                .then_with(|| a.message.cmp(&b.message))
+        });
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckScope {
     All,

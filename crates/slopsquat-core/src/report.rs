@@ -84,13 +84,25 @@ fn render_sarif(findings: &[Finding]) -> Result<String> {
         })
         .collect();
 
+    let rules = json!([
+        {"id": "NONEXISTENT", "shortDescription": {"text": "Package does not exist on target registry"}},
+        {"id": "FRESH_PACKAGE", "shortDescription": {"text": "Package was published more recently than fresh_days_threshold"}},
+        {"id": "TYPOSQUAT_RISK", "shortDescription": {"text": "Package name is 1 edit away from a popular package"}},
+        {"id": "ASSERTIONLESS_TEST", "shortDescription": {"text": "Test body contains no assertions"}},
+        {"id": "TAUTOLOGICAL_ASSERT", "shortDescription": {"text": "Assertion always evaluates to true"}},
+        {"id": "EMPTY_TEST_BODY", "shortDescription": {"text": "Test body contains no executable statements"}},
+        {"id": "SELF_MOCKING_TEST", "shortDescription": {"text": "Test mocks its own module under test"}}
+    ]);
+
     let doc = json!({
         "version": "2.1.0",
         "runs": [{
             "tool": {
                 "driver": {
                     "name": "slopsquat",
-                    "version": env!("CARGO_PKG_VERSION")
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "informationUri": "https://github.com/alibakhtiari/slopsquat",
+                    "rules": rules
                 }
             },
             "results": results
@@ -121,6 +133,13 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
         assert_eq!(parsed["version"], "2.1.0");
         assert_eq!(parsed["runs"][0]["results"][0]["ruleId"], "NONEXISTENT");
+        assert_eq!(
+            parsed["runs"][0]["tool"]["driver"]["rules"]
+                .as_array()
+                .unwrap()
+                .len(),
+            7
+        );
     }
 
     #[test]

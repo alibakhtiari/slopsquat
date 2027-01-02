@@ -254,13 +254,7 @@ async fn run() -> Result<bool> {
                 }
             }
 
-            findings.sort_by(|a, b| {
-                a.file
-                    .cmp(&b.file)
-                    .then_with(|| a.line.cmp(&b.line))
-                    .then_with(|| a.rule.as_str().cmp(b.rule.as_str()))
-                    .then_with(|| a.message.cmp(&b.message))
-            });
+            Finding::sort_deterministic(&mut findings);
 
             if let Some(baseline_out) = write_baseline {
                 let snapshot = Baseline::from_findings(&findings);

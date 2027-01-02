@@ -25,8 +25,16 @@ inputs:
     description: "Optional path to JSON baseline file"
     required: false
     default: ""
+  cache:
+    description: "Optional path to local registry lookup cache"
+    required: false
+    default: ""
+  offline:
+    description: "Cache-only mode: never make outbound registry HTTP requests (true/false)"
+    required: false
+    default: "false"
   version:
-    description: "Release tag to download (e.g., v0.1.0 or latest)"
+    description: "Release tag to download (e.g., v0.1.5 or latest)"
     required: false
     default: "latest"
   repository:
@@ -71,6 +79,7 @@ runs:
         ARCHIVE="slopsquat-${TAG}-${TARGET}.${EXT}"
         BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
         TMP_DIR="$(mktemp -d)"
+        trap 'rm -rf "${TMP_DIR}"' EXIT
         curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
         curl -fsSL "${BASE_URL}/${ARCHIVE}.sha256" -o "${TMP_DIR}/${ARCHIVE}.sha256"
 
@@ -95,15 +104,31 @@ runs:
 
     - name: Run slopsquat
       shell: bash
+      env:
+        INPUT_ONLY: ${{ inputs.only }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_FAIL_ON: ${{ inputs.fail_on }}
+        INPUT_DIFF: ${{ inputs.diff }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_CACHE: ${{ inputs.cache }}
+        INPUT_OFFLINE: ${{ inputs.offline }}
       run: |
-        ARGS=(check --only "${{ inputs.only }}" --format "${{ inputs.format }}" --fail-on "${{ inputs.fail_on }}")
-        if [ -n "${{ inputs.diff }}" ]; then
-          ARGS+=(--diff "${{ inputs.diff }}")
+        set -euo pipefail
+        ARGS=(check --only "${INPUT_ONLY}" --format "${INPUT_FORMAT}" --fail-on "${INPUT_FAIL_ON}")
+        if [ -n "${INPUT_DIFF}" ]; then
+          ARGS+=(--diff "${INPUT_DIFF}")
         fi
-        if [ -f "${{ inputs.config }}" ]; then
-          ARGS+=(--config "${{ inputs.config }}")
+        if [ -n "${INPUT_CONFIG}" ] && [ -f "${INPUT_CONFIG}" ]; then
+          ARGS+=(--config "${INPUT_CONFIG}")
         fi
-        if [ -n "${{ inputs.baseline }}" ] && [ -f "${{ inputs.baseline }}" ]; then
-          ARGS+=(--baseline "${{ inputs.baseline }}")
+        if [ -n "${INPUT_BASELINE}" ] && [ -f "${INPUT_BASELINE}" ]; then
+          ARGS+=(--baseline "${INPUT_BASELINE}")
+        fi
+        if [ -n "${INPUT_CACHE}" ]; then
+          ARGS+=(--cache "${INPUT_CACHE}")
+        fi
+        if [ "${INPUT_OFFLINE}" = "true" ]; then
+          ARGS+=(--offline)
         fi
         slopsquat "${ARGS[@]}"

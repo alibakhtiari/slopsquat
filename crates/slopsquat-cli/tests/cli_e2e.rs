@@ -159,3 +159,49 @@ fn cli_sarif_schema_and_crlf_self_mocking_rule() {
         "expected SELF_MOCKING_TEST in SARIF results: {results:?}"
     );
 }
+
+#[test]
+fn cli_offline_mode_uses_local_cache_without_network() {
+    let tmp = TempDir::new().expect("tempdir");
+    let pkg_json = tmp.path().join("package.json");
+    std::fs::write(
+        &pkg_json,
+        "{\n  \"dependencies\": {\n    \"hallucinated-ai-pkg\": \"^1.0.0\"\n  }\n}\n",
+    )
+    .unwrap();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let cache_path = tmp.path().join("cache.json");
+    let cache_json = serde_json::json!({
+        "entries": {
+            "npm:hallucinated-ai-pkg": {
+                "exists": false,
+                "created_at_epoch": null,
+                "cached_at_epoch": now
+            }
+        }
+    });
+    std::fs::write(&cache_path, cache_json.to_string()).unwrap();
+
+    let out = Command::new(slopsquat_bin())
+        .args([
+            "check",
+            "--only",
+            "deps",
+            "--offline",
+            "--format",
+            "json",
+            "--cache",
+        ])
+        .arg(&cache_path)
+        .arg(&pkg_json)
+        .output()
+        .expect("run slopsquat offline");
+    assert_eq!(out.status.code(), Some(1));
+    let findings: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).expect("valid json");
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["rule"], "NONEXISTENT");
+}

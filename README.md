@@ -52,6 +52,9 @@ slopsquat check --staged
 # Dependency verification only
 slopsquat check --staged --only deps
 
+# Air-gapped / cache-only dependency check (zero outbound HTTP requests)
+slopsquat check --staged --only deps --offline --cache .slopsquat-cache.json
+
 # Emit SARIF 2.1.0 for GitHub Code Scanning
 slopsquat check --diff origin/main...HEAD --format sarif > slopsquat.sarif
 

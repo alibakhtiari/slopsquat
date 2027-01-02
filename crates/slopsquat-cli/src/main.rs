@@ -60,6 +60,10 @@ enum Commands {
         #[arg(long)]
         no_cache: bool,
 
+        /// Cache-only mode: never make outbound registry HTTP requests
+        #[arg(long)]
+        offline: bool,
+
         /// Optional JSON baseline file of pre-existing findings to suppress
         #[arg(long)]
         baseline: Option<PathBuf>,
@@ -153,6 +157,7 @@ async fn run() -> Result<bool> {
             config,
             cache,
             no_cache,
+            offline,
             baseline,
             write_baseline,
             files,
@@ -229,10 +234,13 @@ async fn run() -> Result<bool> {
                     } else {
                         RegistryCache::load(&cache)
                     };
-                    let client =
-                        RegistryClient::with_cache(RegistryEndpoints::default(), reg_cache)?;
+                    let client = RegistryClient::with_cache_and_offline(
+                        RegistryEndpoints::default(),
+                        reg_cache,
+                        offline,
+                    )?;
                     findings.extend(client.verify_packages(&packages, &cfg).await);
-                    if !no_cache {
+                    if !no_cache && !offline {
                         let _ = client.save_cache(&cache);
                     }
                 }

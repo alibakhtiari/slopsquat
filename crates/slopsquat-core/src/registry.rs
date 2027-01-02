@@ -3,14 +3,14 @@ use crate::error::{Result, SlopsquatError};
 use crate::types::{Ecosystem, Finding, PackageRef, RuleId, Severity};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-const USER_AGENT: &str = "slopsquat/0.1.0";
+const USER_AGENT: &str = concat!("slopsquat/", env!("CARGO_PKG_VERSION"));
 const CACHE_TTL_SECS: i64 = 86_400;
 const MAX_CONCURRENCY_CAP: usize = 64;
 
@@ -118,11 +118,19 @@ impl RegistryCache {
                 })?;
             }
         }
-        let tmp_path = path.with_extension("json.tmp");
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("slopsquat-cache");
+        let tmp_path = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
         std::fs::write(&tmp_path, json).map_err(|source| SlopsquatError::Io {
             path: tmp_path.clone(),
             source,
         })?;
+        #[cfg(windows)]
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
         std::fs::rename(&tmp_path, path).map_err(|source| SlopsquatError::Io {
             path: path.to_path_buf(),
             source,
@@ -167,14 +175,23 @@ pub struct RegistryClient {
     http: Client,
     endpoints: Arc<RegistryEndpoints>,
     cache: Arc<Mutex<RegistryCache>>,
+    offline: bool,
 }
 
 impl RegistryClient {
     pub fn new(endpoints: RegistryEndpoints) -> Result<Self> {
-        Self::with_cache(endpoints, RegistryCache::default())
+        Self::with_cache_and_offline(endpoints, RegistryCache::default(), false)
     }
 
     pub fn with_cache(endpoints: RegistryEndpoints, cache: RegistryCache) -> Result<Self> {
+        Self::with_cache_and_offline(endpoints, cache, false)
+    }
+
+    pub fn with_cache_and_offline(
+        endpoints: RegistryEndpoints,
+        cache: RegistryCache,
+        offline: bool,
+    ) -> Result<Self> {
         let http = Client::builder()
             .user_agent(USER_AGENT)
             .timeout(Duration::from_secs(8))
@@ -183,6 +200,7 @@ impl RegistryClient {
             http,
             endpoints: Arc::new(endpoints),
             cache: Arc::new(Mutex::new(cache)),
+            offline,
         })
     }
 
@@ -209,6 +227,10 @@ impl RegistryClient {
                     LookupOutcome::NotFound
                 };
             }
+        }
+
+        if self.offline {
+            return LookupOutcome::NetworkError;
         }
 
         let url = match ecosystem {
@@ -272,33 +294,50 @@ impl RegistryClient {
         let fresh_secs = (config.deps.fresh_days_threshold as i64).saturating_mul(86_400);
         let fresh_days_threshold = config.deps.fresh_days_threshold;
 
+        let allowed_pkgs: Vec<&PackageRef> = packages
+            .iter()
+            .filter(|p| !config.is_package_allowed(&p.name))
+            .collect();
+
+        let mut seen_keys = HashSet::new();
+        let mut unique_keys: Vec<(Ecosystem, String)> = Vec::new();
+        for pkg in &allowed_pkgs {
+            let key = (pkg.ecosystem, pkg.name.clone());
+            if seen_keys.insert(key.clone()) {
+                unique_keys.push(key);
+            }
+        }
+
         let sem = Arc::new(Semaphore::new(concurrency));
         let mut join_set = JoinSet::new();
 
-        for pkg in packages
-            .iter()
-            .filter(|p| !config.is_package_allowed(&p.name))
-            .cloned()
-        {
+        for (ecosystem, name) in unique_keys {
             let client = self.clone();
             let permit = Arc::clone(&sem);
             join_set.spawn(async move {
                 let _guard = permit.acquire_owned().await.ok()?;
-                let outcome = client.lookup(pkg.ecosystem, &pkg.name).await;
-                Some(evaluate_lookup_outcome(
-                    pkg,
+                let outcome = client.lookup(ecosystem, &name).await;
+                Some(((ecosystem, name), outcome))
+            });
+        }
+
+        let mut outcomes: HashMap<(Ecosystem, String), LookupOutcome> = HashMap::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Some((key, outcome))) = res {
+                outcomes.insert(key, outcome);
+            }
+        }
+
+        let mut findings = Vec::new();
+        for pkg in allowed_pkgs {
+            if let Some(&outcome) = outcomes.get(&(pkg.ecosystem, pkg.name.clone())) {
+                findings.extend(evaluate_lookup_outcome(
+                    pkg.clone(),
                     outcome,
                     now,
                     fresh_secs,
                     fresh_days_threshold,
-                ))
-            });
-        }
-
-        let mut findings = Vec::new();
-        while let Some(res) = join_set.join_next().await {
-            if let Ok(Some(batch)) = res {
-                findings.extend(batch);
+                ));
             }
         }
 
@@ -677,5 +716,74 @@ mod tests {
         assert!(!is_safe_package_name("pkg?foo=1"));
         assert!(!is_safe_package_name("pkg#frag"));
         assert!(is_safe_package_name("@scope/pkg-name"));
+    }
+
+    #[tokio::test]
+    async fn offline_mode_uses_cache_without_network_and_deduplicates_refs() {
+        let now = unix_now_secs();
+        let mut cache = RegistryCache::default();
+        cache.insert(
+            Ecosystem::Npm,
+            "hallucinated-pkg",
+            CachedPackage {
+                exists: false,
+                created_at_epoch: None,
+                cached_at_epoch: now,
+            },
+        );
+        cache.insert(
+            Ecosystem::Npm,
+            "brand-new-pkg",
+            CachedPackage {
+                exists: true,
+                created_at_epoch: Some(now - 86_400),
+                cached_at_epoch: now,
+            },
+        );
+
+        let client =
+            RegistryClient::with_cache_and_offline(RegistryEndpoints::default(), cache, true)
+                .unwrap();
+
+        assert_eq!(
+            client.lookup(Ecosystem::Npm, "uncached-pkg").await,
+            LookupOutcome::NetworkError
+        );
+
+        let pkgs = vec![
+            PackageRef {
+                ecosystem: Ecosystem::Npm,
+                name: "hallucinated-pkg".into(),
+                file: PathBuf::from("a.ts"),
+                line: 1,
+            },
+            PackageRef {
+                ecosystem: Ecosystem::Npm,
+                name: "hallucinated-pkg".into(),
+                file: PathBuf::from("b.ts"),
+                line: 3,
+            },
+            PackageRef {
+                ecosystem: Ecosystem::Npm,
+                name: "brand-new-pkg".into(),
+                file: PathBuf::from("c.ts"),
+                line: 5,
+            },
+            PackageRef {
+                ecosystem: Ecosystem::Npm,
+                name: "uncached-pkg".into(),
+                file: PathBuf::from("d.ts"),
+                line: 7,
+            },
+        ];
+
+        let findings = client.verify_packages(&pkgs, &Config::default()).await;
+        assert_eq!(findings.len(), 3);
+        assert_eq!(findings[0].file, PathBuf::from("a.ts"));
+        assert_eq!(findings[0].rule, RuleId::Nonexistent);
+        assert_eq!(findings[1].file, PathBuf::from("b.ts"));
+        assert_eq!(findings[1].rule, RuleId::Nonexistent);
+        assert_eq!(findings[2].file, PathBuf::from("c.ts"));
+        assert_eq!(findings[2].rule, RuleId::FreshPackage);
     }
 }

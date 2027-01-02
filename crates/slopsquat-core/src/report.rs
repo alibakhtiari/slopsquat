@@ -38,6 +38,12 @@ fn escape_github_data(s: &str) -> String {
         .replace('\n', "%0A")
 }
 
+fn escape_github_property(s: &str) -> String {
+    escape_github_data(s)
+        .replace(':', "%3A")
+        .replace(',', "%2C")
+}
+
 fn render_github(findings: &[Finding]) -> String {
     let mut lines = Vec::with_capacity(findings.len());
     for f in findings {
@@ -47,7 +53,7 @@ fn render_github(findings: &[Finding]) -> String {
         };
         lines.push(format!(
             "::{level} file={},line={},title={}::{}",
-            escape_github_data(&f.file.to_string_lossy()),
+            escape_github_property(&f.file.to_string_lossy()),
             f.line,
             f.rule,
             escape_github_data(&f.message)
@@ -131,6 +137,20 @@ mod tests {
         assert_eq!(
             rendered,
             "::warning file=tests/a.test.ts,line=4,title=TAUTOLOGICAL_ASSERT::100%25 fake%0Asecond line"
+        );
+
+        let win_finding = vec![Finding {
+            rule: RuleId::Nonexistent,
+            severity: Severity::Error,
+            file: PathBuf::from("C:/src/a,b.ts"),
+            line: 1,
+            message: "bad".into(),
+            suggestion: None,
+        }];
+        let rendered_win = render_findings(&win_finding, OutputFormat::Github).unwrap();
+        assert_eq!(
+            rendered_win,
+            "::error file=C%3A/src/a%2Cb.ts,line=1,title=NONEXISTENT::bad"
         );
     }
 }

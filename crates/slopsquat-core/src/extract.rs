@@ -442,7 +442,7 @@ fn normalize_npm_specifier(raw_quoted: &str) -> Option<String> {
         raw.split('/').next()?.to_string()
     };
 
-    if NODE_BUILTINS.contains(&pkg.as_str()) {
+    if NODE_BUILTINS.binary_search(&pkg.as_str()).is_ok() {
         None
     } else {
         Some(pkg)
@@ -493,7 +493,7 @@ fn normalize_py_module(raw: &str) -> Option<String> {
         return None;
     }
     let root = trimmed.split('.').next()?;
-    if PYTHON_STDLIB.contains(&root) {
+    if PYTHON_STDLIB.binary_search(&root).is_ok() {
         None
     } else {
         Some(root.to_string())
@@ -875,5 +875,11 @@ import newPkg from 'new-pkg';
         let members = discover_workspace_members(tmp.path());
         assert!(members.contains("my-lib"));
         assert!(members.contains("my_lib"));
+    }
+
+    #[test]
+    fn stdlib_lookup_tables_remain_sorted_for_binary_search() {
+        assert!(NODE_BUILTINS.windows(2).all(|w| w[0] < w[1]));
+        assert!(PYTHON_STDLIB.windows(2).all(|w| w[0] < w[1]));
     }
 }

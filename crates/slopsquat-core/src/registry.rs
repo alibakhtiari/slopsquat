@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::error::{Result, SlopsquatError};
+use crate::error::Result;
 use crate::types::{Ecosystem, Finding, PackageRef, RuleId, Severity};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -110,32 +110,7 @@ impl RegistryCache {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         let json = serde_json::to_string_pretty(self)?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|source| SlopsquatError::Io {
-                    path: parent.to_path_buf(),
-                    source,
-                })?;
-            }
-        }
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("slopsquat-cache");
-        let tmp_path = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-        std::fs::write(&tmp_path, json).map_err(|source| SlopsquatError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-        #[cfg(windows)]
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-        }
-        std::fs::rename(&tmp_path, path).map_err(|source| SlopsquatError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Ok(())
+        crate::atomic_write_file(path, &json)
     }
 
     fn key(ecosystem: Ecosystem, name: &str) -> String {

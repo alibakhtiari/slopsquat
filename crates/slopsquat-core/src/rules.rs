@@ -203,7 +203,11 @@ fn inspect_js_assertions(
     if node.kind() == "call_expression" {
         if let Ok(full_text) = node.utf8_text(src) {
             let trimmed = full_text.trim();
-            if JS_ASSERT_CALLEES.iter().any(|c| trimmed.starts_with(c)) {
+            if JS_ASSERT_CALLEES.iter().any(|c| {
+                trimmed
+                    .strip_prefix(c)
+                    .is_some_and(|rest| rest.starts_with('(') || rest.starts_with('.'))
+            }) {
                 *has_assertion = true;
             }
             if is_js_tautology(trimmed) {
@@ -400,10 +404,16 @@ fn inspect_py_assertions(
         }
     } else if node.kind() == "call" {
         if let Ok(text) = node.utf8_text(src) {
-            if PY_ASSERT_PREFIXES
-                .iter()
-                .any(|p| text.trim().starts_with(p))
-            {
+            let trimmed = text.trim();
+            if PY_ASSERT_PREFIXES.iter().any(|p| {
+                trimmed.strip_prefix(p).is_some_and(|rest| {
+                    if *p == "self.assert" {
+                        rest.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
+                    } else {
+                        rest.starts_with('(') || rest.starts_with('.')
+                    }
+                })
+            }) {
                 *has_assertion = true;
             }
         }
@@ -580,9 +590,10 @@ fn inspect_rust_assertions(
 
 fn is_rust_tautology(macro_name: &str, full_text: &str) -> bool {
     let compact: String = full_text.chars().filter(|c| !c.is_whitespace()).collect();
-    if macro_name == "assert" {
+    if matches!(macro_name, "assert" | "debug_assert") {
+        let prefix = format!("{macro_name}!(");
         if let Some(inner) = compact
-            .strip_prefix("assert!(")
+            .strip_prefix(&prefix)
             .and_then(|s| s.strip_suffix(')'))
         {
             let first = split_top_level_commas(inner)
@@ -594,9 +605,10 @@ fn is_rust_tautology(macro_name: &str, full_text: &str) -> bool {
             }
         }
     }
-    if macro_name == "assert_eq" {
+    if matches!(macro_name, "assert_eq" | "debug_assert_eq") {
+        let prefix = format!("{macro_name}!(");
         if let Some(inner) = compact
-            .strip_prefix("assert_eq!(")
+            .strip_prefix(&prefix)
             .and_then(|s| s.strip_suffix(')'))
         {
             let args = split_top_level_commas(inner);
@@ -895,5 +907,25 @@ def test_charge():
         );
         assert_eq!(py_findings.len(), 1);
         assert_eq!(py_findings[0].rule, RuleId::SelfMockingTest);
+    }
+
+    #[test]
+    fn avoids_assertion_prefix_false_negatives_and_flags_debug_assert_tautology() {
+        let ts_src = "test('misleading helper', () => { expectedValue(); shouldSkip(); });";
+        let ts_findings =
+            check_test_file(&PathBuf::from("src/a.test.ts"), ts_src, &Config::default());
+        assert_eq!(ts_findings.len(), 1);
+        assert_eq!(ts_findings[0].rule, RuleId::AssertionlessTest);
+
+        let py_src = "def test_misleading():\n    assertive_helper()\n";
+        let py_findings = check_test_file(&PathBuf::from("test_a.py"), py_src, &Config::default());
+        assert_eq!(py_findings.len(), 1);
+        assert_eq!(py_findings[0].rule, RuleId::AssertionlessTest);
+
+        let rs_src = "#[test]\nfn dbg_taut() {\n    debug_assert_eq!(42, 42);\n}\n";
+        let rs_findings =
+            check_test_file(&PathBuf::from("src/a_test.rs"), rs_src, &Config::default());
+        assert_eq!(rs_findings.len(), 1);
+        assert_eq!(rs_findings[0].rule, RuleId::TautologicalAssert);
     }
 }

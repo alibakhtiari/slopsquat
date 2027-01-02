@@ -32,6 +32,7 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN=1; shift ;;
     --skip-checks) SKIP_CHECKS=1; shift ;;
     -h|--help) sed -n '3,11p' "$0"; exit 0 ;;
+    v*) TAG="$1"; shift ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done

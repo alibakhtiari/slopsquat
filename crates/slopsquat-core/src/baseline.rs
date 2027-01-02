@@ -59,26 +59,7 @@ impl Baseline {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         let serialized = serde_json::to_string_pretty(self)?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|source| SlopsquatError::Io {
-                    path: parent.to_path_buf(),
-                    source,
-                })?;
-            }
-        }
-        let tmp_path = path.with_extension("json.tmp");
-        std::fs::write(&tmp_path, format!("{serialized}\n")).map_err(|source| {
-            SlopsquatError::Io {
-                path: tmp_path.clone(),
-                source,
-            }
-        })?;
-        std::fs::rename(&tmp_path, path).map_err(|source| SlopsquatError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Ok(())
+        crate::atomic_write_file(path, &format!("{serialized}\n"))
     }
 
     pub fn filter(&self, findings: Vec<Finding>) -> Vec<Finding> {
